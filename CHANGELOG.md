@@ -7,11 +7,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Spec generation places the measured waits itself, right after the keys that caused loading,
+  and keyframes exclude loading animations, so checkpoints describe settled screens.
 - Screen-change detection counts changed pixels instead of averaging the difference, so small
   changes such as a play/pause icon are detected.
 
 ### Added
 
+- Web UI (`tvpilot serve`): live MJPEG view, on-screen and keyboard remote, spec editor and runs,
+  agent goals, and recording, with live progress over Server-Sent Events, Stop, and HTML reports.
+  Localhost only by default; other hosts require a generated token.
+- Runs and agent goals can be stopped between steps and turns.
+- A shared frame reader so the live view, recorder, and agent can use one capture device; it
+  returns frames captured after each request, so screenshots never predate a key press.
 - `tvpilot record`: drive the TV from the keyboard while the screen changes and keys are
   recorded on one timeline, then turned into a spec.
 - `tvpilot generate`: write a spec from a recording or a video file (`exact` or `goals` style).

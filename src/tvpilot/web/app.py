@@ -1,0 +1,550 @@
+"""The web UI: a live view of the TV, a remote, and runs, goals, and recordings with live progress.
+
+One process drives one TV. Long work (a spec run, an agent goal, writing a spec from a
+recording) runs as a background job; the browser follows its progress over Server-Sent Events.
+"""
+
+import asyncio
+import base64
+import io
+import json
+import re
+import secrets
+import threading
+import time
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from PIL import Image
+from pydantic import BaseModel, Field
+
+from tvpilot import __version__
+from tvpilot.agent import AgentSettings, AgentTurn, VisionAgent
+from tvpilot.devices.base import DeviceError, TVDevice, resolve_app
+from tvpilot.devices.keys import literal_keys
+from tvpilot.generate import GenerationError, Style, generate_spec, spec_from_events
+from tvpilot.llm.base import ManagedModel
+from tvpilot.llm.config import SETUP_HINT
+from tvpilot.record import Recorder
+from tvpilot.report import render_report
+from tvpilot.spec import (
+    Runner,
+    SpecError,
+    StepResult,
+    StepStatus,
+    TestSpec,
+    dump_spec,
+    load_spec,
+    parse_spec,
+)
+from tvpilot.spec.models import GoalStep
+from tvpilot.video.frames import FrameError, FrameSource, encode_jpeg
+from tvpilot.video.shared import LatestFrame
+from tvpilot.web.jobs import Event, Job, JobBody, JobBusyError, JobManager
+
+STATIC_DIR = Path(__file__).parent / "static"
+STREAM_FPS = 8
+STREAM_WIDTH = 960
+THUMBNAIL_WIDTH = 320
+TOKEN_COOKIE = "tvpilot_token"
+SKIPPED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
+MAX_SPECS = 500
+
+
+@dataclass
+class WebState:
+    """Everything the web app needs; built by ``tvpilot serve`` (or by tests)."""
+
+    device: TVDevice
+    device_label: str
+    screen: FrameSource | None
+    specs_dir: Path
+    model_factory: Callable[[], ManagedModel | None]
+    describe: Callable[[], str] | None = None
+    token: str | None = None  # required on every request when set
+    agent_settings: AgentSettings | None = None
+    sleep: Callable[[float], None] = time.sleep
+    jobs: JobManager = field(default_factory=JobManager)
+    reports: dict[int, str] = field(default_factory=dict)
+    recorder: Recorder | None = None
+    device_lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+class PressRequest(BaseModel):
+    keys: list[str] = Field(min_length=1, max_length=20)
+
+
+class TypeRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=200)
+
+
+class LaunchRequest(BaseModel):
+    app: str = Field(min_length=1)
+
+
+class SpecText(BaseModel):
+    text: str
+
+
+class RunRequest(BaseModel):
+    path: str | None = None
+    text: str | None = None  # unsaved editor contents; takes precedence over ``path``
+
+
+class GoalRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+    max_steps: int = Field(default=15, ge=1, le=100)
+
+
+class RecordStopRequest(BaseModel):
+    style: Style | None = None
+    ai: bool = True
+    name: str | None = Field(default=None, max_length=80)
+
+
+def create_app(state: WebState) -> FastAPI:
+    app = FastAPI(title="TVPilot", version=__version__, docs_url="/api/docs", redoc_url=None)
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+    if state.token:
+        _require_token(app, state.token)
+
+    @app.get("/", include_in_schema=False)
+    def index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/api/status")
+    def status() -> dict[str, Any]:
+        job = state.jobs.current
+        return {
+            "version": __version__,
+            "device": state.device_label,
+            "has_screen": state.screen is not None,
+            "job": job.to_dict() if job else None,
+            "recording": state.recorder is not None,
+            "specs_dir": str(state.specs_dir),
+        }
+
+    _add_screen_routes(app, state)
+    _add_remote_routes(app, state)
+    _add_spec_routes(app, state)
+    _add_job_routes(app, state)
+    _add_recording_routes(app, state)
+    return app
+
+
+def _add_screen_routes(app: FastAPI, state: WebState) -> None:
+    """Live view: a single frame and an MJPEG stream."""
+
+    @app.get("/api/screen.jpg")
+    def screenshot() -> Response:
+        return Response(_frame_jpeg(state), media_type="image/jpeg")
+
+    @app.get("/api/stream.mjpg")
+    async def stream(request: Request, limit: int = 0) -> StreamingResponse:
+        _frame_jpeg(state)  # fail with a proper status before streaming starts
+
+        async def frames() -> AsyncIterator[bytes]:
+            sent = 0
+            while not limit or sent < limit:
+                if await request.is_disconnected():
+                    break
+                jpeg = await asyncio.to_thread(_frame_jpeg, state, live=True)
+                yield (
+                    b"--frame\r\nContent-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(jpeg)}\r\n\r\n".encode()
+                    + jpeg
+                    + b"\r\n"
+                )
+                sent += 1
+                await asyncio.sleep(1 / STREAM_FPS)
+
+        return StreamingResponse(frames(), media_type="multipart/x-mixed-replace; boundary=frame")
+
+
+def _add_remote_routes(app: FastAPI, state: WebState) -> None:
+    """Remote keys, text input, and apps."""
+
+    @app.post("/api/press")
+    def press(body: PressRequest) -> dict[str, Any]:
+        _require_idle(state, allow_recording=True)
+        _send_keys(state, body.keys)
+        return {"ok": True, "screen": state.describe() if state.describe else None}
+
+    @app.post("/api/type")
+    def type_text(body: TypeRequest) -> dict[str, Any]:
+        _require_idle(state, allow_recording=True)
+        _send_keys(state, literal_keys(body.text))
+        return {"ok": True}
+
+    @app.get("/api/apps")
+    def apps() -> list[dict[str, str]]:
+        try:
+            return [{"id": a.id, "name": a.name} for a in state.device.apps()]
+        except DeviceError as e:
+            raise HTTPException(502, str(e)) from e
+
+    @app.post("/api/launch")
+    def launch(body: LaunchRequest) -> dict[str, Any]:
+        _require_idle(state)
+        try:
+            target = resolve_app(body.app, state.device.apps())
+            state.device.launch(target.id)
+        except DeviceError as e:
+            raise HTTPException(502, str(e)) from e
+        return {"ok": True, "app": target.name}
+
+
+def _add_spec_routes(app: FastAPI, state: WebState) -> None:
+    """Listing, reading, and saving spec files under the specs directory."""
+
+    @app.get("/api/specs")
+    def specs() -> list[str]:
+        return _list_specs(state.specs_dir)
+
+    @app.get("/api/specs/{path:path}")
+    def read_spec(path: str) -> dict[str, str]:
+        file = _spec_path(state, path)
+        if not file.is_file():
+            raise HTTPException(404, f"no spec at {path}")
+        return {"path": path, "text": file.read_text(encoding="utf-8")}
+
+    @app.put("/api/specs/{path:path}")
+    def save_spec(path: str, body: SpecText) -> dict[str, Any]:
+        file = _spec_path(state, path)
+        spec = _parse_text(body.text)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(body.text, encoding="utf-8")
+        return {"ok": True, "path": path, "steps": len(spec.steps)}
+
+
+def _add_job_routes(app: FastAPI, state: WebState) -> None:
+    """Runs and goals as background jobs, their event feed, and reports."""
+
+    @app.post("/api/run")
+    def run(body: RunRequest) -> dict[str, Any]:
+        if body.text is not None:
+            spec = _parse_text(body.text)
+        elif body.path:
+            try:
+                spec = load_spec(_spec_path(state, body.path))
+            except SpecError as e:
+                raise HTTPException(400, str(e)) from e
+        else:
+            raise HTTPException(400, "give a spec path or text")
+        return _start(state, "run", spec.name, _run_job(state, spec))
+
+    @app.post("/api/goal")
+    def goal(body: GoalRequest) -> dict[str, Any]:
+        spec = TestSpec(
+            name=f"Goal: {body.text}", steps=[GoalStep(goal=body.text, max_steps=body.max_steps)]
+        )
+        return _start(state, "goal", body.text, _run_job(state, spec))
+
+    @app.post("/api/stop")
+    def stop() -> dict[str, bool]:
+        return {"stopping": state.jobs.stop()}
+
+    @app.get("/api/events")
+    async def events(request: Request, since: int = -1, follow: bool = True) -> StreamingResponse:
+        last_seen = request.headers.get("last-event-id", "")
+        if since >= 0:
+            cursor = since
+        elif last_seen.isdigit():  # the browser reconnecting after a dropped connection
+            cursor = int(last_seen) + 1
+        else:
+            cursor = state.jobs.replay_cursor()
+
+        async def feed() -> AsyncIterator[str]:
+            nonlocal cursor
+            yield "retry: 2000\n\n"
+            while True:
+                batch = await asyncio.to_thread(
+                    state.jobs.events_since, cursor, timeout=15.0 if follow else 0.0
+                )
+                for event in batch:
+                    yield f"id: {event['id']}\ndata: {json.dumps(event)}\n\n"
+                    cursor = event["id"] + 1
+                if not follow:
+                    break
+                if not batch:
+                    yield ": keep-alive\n\n"
+                if await request.is_disconnected():
+                    break
+
+        return StreamingResponse(
+            feed(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/api/reports/{job_id}", response_class=HTMLResponse)
+    def report(job_id: int) -> str:
+        if job_id not in state.reports:
+            raise HTTPException(404, "no report for that job")
+        return state.reports[job_id]
+
+
+def _add_recording_routes(app: FastAPI, state: WebState) -> None:
+    """Recording a session from the web remote and writing a spec from it."""
+
+    @app.post("/api/record/start")
+    def record_start() -> dict[str, Any]:
+        _require_idle(state)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        root = _unique_path(state.specs_dir / "recordings", stamp, "")
+        state.recorder = Recorder(root, state.screen, source_name=state.device_label)
+        state.recorder.start()
+        state.jobs.publish({"type": "recording", "active": True, "path": _relative(state, root)})
+        return {"ok": True, "path": _relative(state, root)}
+
+    @app.post("/api/record/stop")
+    def record_stop(body: RecordStopRequest) -> dict[str, Any]:
+        recorder = state.recorder
+        if recorder is None:
+            raise HTTPException(409, "not recording")
+        recording = recorder.stop()
+        state.recorder = None
+        state.jobs.publish({"type": "recording", "active": False})
+        summary = f"{len(recording.events)} keys, {len(recording.frames)} screen changes"
+
+        def body_fn(job: Job, publish: Callable[[Event], None]) -> dict[str, Any]:
+            publish({"type": "log", "message": f"Recorded {summary}."})
+            model = state.model_factory() if body.ai else None
+            note = ""
+            if model is not None:
+                publish({"type": "log", "message": f"Writing the spec with {model.name}…"})
+                model.on_retry = _retry_logger(publish)
+                try:
+                    generated = generate_spec(recording, model, style=body.style, name=body.name)
+                except GenerationError as e:
+                    return {"status": "error", "message": str(e)}
+                finally:
+                    model.close()
+                spec, note = generated.spec, generated.note
+            elif recording.events:
+                if body.ai:
+                    note = "no API key, so the spec has no AI checkpoints"
+                name = body.name or f"Recorded {recording.name}"
+                spec = spec_from_events(recording.events, name=name, frames=recording.frames)
+            else:
+                return {"status": "error", "message": "no keys were recorded"}
+            file = _unique_spec_path(state.specs_dir, spec.name)
+            text = dump_spec(spec)
+            file.write_text(text, encoding="utf-8")
+            return {
+                "status": "done",
+                "summary": f"Saved {_relative(state, file)}",
+                "note": note,
+                "spec_path": _relative(state, file),
+                "spec_text": text,
+            }
+
+        return _start(state, "generate", "Write spec from recording", body_fn)
+
+
+# --- helpers ----------------------------------------------------------------------------------
+
+
+def _require_token(app: FastAPI, token: str) -> None:
+    @app.middleware("http")
+    async def check_token(request: Request, call_next: Callable[..., Any]) -> Response:
+        given = request.query_params.get("token") or request.cookies.get(TOKEN_COOKIE, "")
+        if not secrets.compare_digest(given, token):
+            return Response("Missing or wrong token: open the URL printed by tvpilot serve.", 401)
+        response: Response = await call_next(request)
+        if request.query_params.get("token"):
+            response.set_cookie(TOKEN_COOKIE, token, httponly=True, samesite="strict")
+        return response
+
+
+def _frame_jpeg(state: WebState, *, live: bool = False) -> bytes:
+    """The screen as JPEG. ``live`` frames may be a few ms old (for the preview stream)."""
+    screen = state.screen
+    if screen is None:
+        raise HTTPException(404, "no screen source: start tvpilot serve with --screen")
+    try:
+        frame = screen.latest() if live and isinstance(screen, LatestFrame) else screen.capture()
+    except FrameError as e:
+        raise HTTPException(503, str(e)) from e
+    return encode_jpeg(frame, max_width=STREAM_WIDTH, quality=75)
+
+
+def _require_idle(state: WebState, *, allow_recording: bool = False) -> None:
+    if state.jobs.busy:
+        raise HTTPException(409, "a job is running; stop it first")
+    if state.recorder is not None and not allow_recording:
+        raise HTTPException(409, "recording; stop the recording first")
+
+
+def _send_keys(state: WebState, keys: list[str]) -> None:
+    with state.device_lock:
+        try:
+            for key in keys:
+                state.device.press(key)
+                if state.recorder is not None:
+                    state.recorder.log_key(key)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        except DeviceError as e:
+            raise HTTPException(502, str(e)) from e
+
+
+def _start(state: WebState, kind: str, title: str, body: JobBody) -> dict[str, Any]:
+    if state.recorder is not None:
+        raise HTTPException(409, "recording; stop the recording first")
+    try:
+        job = state.jobs.start(kind, title, body)
+    except JobBusyError as e:
+        raise HTTPException(409, str(e)) from e
+    return {"job": job.to_dict()}
+
+
+def _retry_logger(publish: Callable[[Event], None]) -> Callable[[float, str], None]:
+    def log(delay: float, reason: str) -> None:
+        publish({"type": "log", "message": f"Waiting {delay:.0f}s to retry ({reason[:120]})"})
+
+    return log
+
+
+def _thumbnail(jpeg: bytes) -> str:
+    with Image.open(io.BytesIO(jpeg)) as image:
+        small = encode_jpeg(image, max_width=THUMBNAIL_WIDTH, quality=65)
+    return "data:image/jpeg;base64," + base64.b64encode(small).decode("ascii")
+
+
+def _step_event(step: StepResult) -> Event:
+    return {
+        "type": "step",
+        "step": {
+            "index": step.index,
+            "label": step.label,
+            "status": step.status.value,
+            "duration": round(step.duration, 2),
+            "message": step.message,
+            "tokens": step.usage.total,
+        },
+    }
+
+
+def _turn_event(turn: AgentTurn) -> Event:
+    return {
+        "type": "turn",
+        "turn": {
+            "index": turn.index,
+            "action": turn.action,
+            "observation": turn.observation,
+            "reasoning": turn.reasoning,
+            "note": turn.note,
+            "duration": round(turn.duration, 1),
+            "tokens": turn.usage.total,
+            "image": _thumbnail(turn.screenshot),
+        },
+    }
+
+
+def _run_job(state: WebState, spec: TestSpec) -> JobBody:
+    def body(job: Job, publish: Callable[[Event], None]) -> dict[str, Any]:
+        model: ManagedModel | None = None
+        if spec.needs_vision:
+            if state.screen is None:
+                return {"status": "error", "message": "AI steps need a screen source (--screen)"}
+            model = state.model_factory()
+            if model is None:
+                return {"status": "error", "message": f"this has AI steps: {SETUP_HINT}"}
+            model.on_retry = _retry_logger(publish)
+        publish({"type": "spec", "steps": [step.label() for step in spec.steps]})
+        try:
+            agent = None
+            if model is not None and state.screen is not None:
+                agent = VisionAgent(
+                    state.device,
+                    state.screen,
+                    model,
+                    settings=state.agent_settings,
+                    on_turn=lambda turn: publish(_turn_event(turn)),
+                    should_stop=job.stop_requested.is_set,
+                    sleep=state.sleep,
+                )
+            # No device lock here: while a job runs, the API rejects key presses (409).
+            result = Runner(
+                state.device,
+                agent=agent,
+                screen=state.screen,
+                on_step=lambda step: publish(_step_event(step)),
+                should_stop=job.stop_requested.is_set,
+                sleep=state.sleep,
+            ).run(spec)
+        finally:
+            if model is not None:
+                model.close()
+        state.reports[job.id] = render_report(
+            result, device=state.device_label, model=model.name if model else ""
+        )
+        passed = sum(step.status is StepStatus.PASSED for step in result.steps)
+        summary = f"{passed}/{len(result.steps)} steps passed in {result.duration:.1f}s"
+        if result.usage.total:
+            summary += f", {result.usage.total:,} tokens"
+        outcome: Literal["stopped", "passed", "failed"] = (
+            "stopped" if result.stopped else "passed" if result.passed else "failed"
+        )
+        return {"status": outcome, "summary": summary, "report": f"/api/reports/{job.id}"}
+
+    return body
+
+
+def _parse_text(text: str) -> TestSpec:
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        raise HTTPException(400, f"invalid YAML: {e}") from e
+    try:
+        return parse_spec(data, source="spec")
+    except SpecError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+def _spec_path(state: WebState, relative: str) -> Path:
+    """Resolve a spec path from the browser, refusing anything outside the specs directory."""
+    root = state.specs_dir.resolve()
+    path = (root / relative).resolve()
+    if not path.is_relative_to(root) or path.suffix not in (".yaml", ".yml"):
+        raise HTTPException(400, "spec paths must be .yaml files inside the specs directory")
+    return path
+
+
+def _relative(state: WebState, path: Path) -> str:
+    return path.resolve().relative_to(state.specs_dir.resolve()).as_posix()
+
+
+def _list_specs(root: Path) -> list[str]:
+    found: list[str] = []
+    for pattern in ("*.yaml", "*.yml"):
+        for path in root.rglob(pattern):
+            parts = path.relative_to(root).parts
+            if any(part.startswith(".") or part in SKIPPED_DIRS for part in parts):
+                continue
+            found.append(path.relative_to(root).as_posix())
+    return sorted(found)[:MAX_SPECS]
+
+
+def _unique_spec_path(root: Path, name: str) -> Path:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:60] or "recorded"
+    return _unique_path(root, slug, ".yaml")
+
+
+def _unique_path(root: Path, stem: str, suffix: str) -> Path:
+    """``root/stem+suffix``, or ``root/stem-2+suffix`` and so on if that exists."""
+    path = root / f"{stem}{suffix}"
+    n = 2
+    while path.exists():
+        path = root / f"{stem}-{n}{suffix}"
+        n += 1
+    return path

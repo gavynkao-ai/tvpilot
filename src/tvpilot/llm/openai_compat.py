@@ -8,14 +8,12 @@ from typing import Any
 
 import httpx
 
-from tvpilot.llm.base import Completion, LLMError, Usage
+from tvpilot.llm.base import Completion, LLMError, RetryCallback, Usage
 
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 AUTH_STATUSES = {401, 403}
 MAX_RETRY_DELAY = 90.0  # seconds; longer waits (e.g. a daily quota) fail instead
 _RETRY_DELAY = re.compile(r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"')
-
-RetryCallback = Callable[[float, str], None]
 
 
 class OpenAICompatModel:

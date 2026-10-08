@@ -217,3 +217,17 @@ def test_screenshot_after_every_step_and_frame_errors_are_tolerated() -> None:
     runner = Runner(FakeDevice(), screen=FlakyScreen(), sleep=lambda _: None)
     result = runner.run(parse_spec({"name": "s", "steps": [{"press": "Up"}] * 3}))
     assert [step.screenshot is not None for step in result.steps] == [True, False, True]
+
+
+def test_stop_request_skips_remaining_steps() -> None:
+    device = FakeDevice()
+    runner = Runner(device, sleep=lambda _: None, should_stop=lambda: len(device.calls) >= 1)
+    result = runner.run(parse_spec({"name": "s", "steps": [{"press": "Up"}] * 3}))
+    assert result.stopped
+    assert not result.passed
+    assert [step.status for step in result.steps] == [
+        StepStatus.PASSED,
+        StepStatus.SKIPPED,
+        StepStatus.SKIPPED,
+    ]
+    assert result.steps[1].message == "stopped"

@@ -11,6 +11,11 @@ TV apps are hard to automate: there is no DOM and no selectors, only a remote co
 picture on the screen. TVPilot drives the TV the way a person does: it looks at the screen, presses
 remote keys, and checks the result.
 
+![The TVPilot web UI: the agent has navigated to Settings > Audio > Volume mode > Night, with each turn's screenshot and reasoning in the activity feed](docs/images/web-ui.png)
+
+*The web UI after a live Gemini run: the agent reached Settings > Audio > Volume mode > Night in
+five turns. Each turn's screenshot, observation, and reasoning streams into the activity feed.*
+
 ## Features
 
 - **Vision agent**: describe a goal ("open Settings > Display > Picture mode") and the agent
@@ -26,6 +31,8 @@ remote keys, and checks the result.
   keys; the model turns the session into a spec with named steps and screen checkpoints, and the
   replayed keys are verified to match the recording exactly. Videos of the screen work too.
 - **Edit in words**: `tvpilot edit spec.yaml "check that Movie is selected at the end"`.
+- **Web UI**: live picture, a remote (on screen or your keyboard), and runs, goals, and
+  recordings with live progress, in one page: `tvpilot serve`.
 
 The first supported platform is Roku, through the public
 [External Control Protocol (ECP)](https://developer.roku.com/docs/developer-program/dev-tools/external-control-api.md).
@@ -94,6 +101,26 @@ Other providers: set `TVPILOT_LLM_API_KEY`, `TVPILOT_LLM_BASE_URL`, and `TVPILOT
 > Free-tier Gemini keys have low per-minute and per-day request limits. TVPilot waits and retries
 > when the provider asks it to; if the provider asks for a long wait (a daily quota), the step fails
 > with that message instead.
+
+## Web UI
+
+```bash
+uv run tvpilot serve --device sim --specs examples/specs
+```
+
+Opens `http://localhost:8000` with:
+
+- **Live screen** (MJPEG) and a **remote**: click the buttons, or focus the screen and use the
+  arrow keys, Enter, Backspace, `H`, and Space.
+- **Run**: pick a spec from `--specs`, edit it in place, run it, and watch each step pass or fail.
+- **Goal**: give the agent a goal and watch every turn, with its screenshot and reasoning.
+- **Record**: record a session with the remote, then get the generated spec, saved next to your
+  other specs and ready to open in the editor.
+- **Stop** any run or goal; it stops at the next step or agent turn.
+- An HTML **report** for every run.
+
+It listens on `127.0.0.1` only. With `--host 0.0.0.0` it prints a URL containing a random token,
+and every request without that token is rejected: whoever can open the page can drive the TV.
 
 ## Record → test
 
@@ -185,6 +212,7 @@ error: my_test.yaml: invalid spec
 | `tvpilot apps -d DEVICE` | List installed apps |
 | `tvpilot info -d DEVICE` | Show device information |
 | `tvpilot discover` | Find Roku devices with SSDP |
+| `tvpilot serve -d DEVICE` | Open the web UI |
 | `tvpilot sim [--port 8060]` | Run the simulated TV as a standalone server |
 
 ## Development

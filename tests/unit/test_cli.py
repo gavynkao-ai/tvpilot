@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 import typer
+from fastapi.testclient import TestClient
 from PIL import Image
 from typer.testing import CliRunner
 
@@ -130,16 +131,9 @@ def test_discover_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
 AI_SPEC = "name: AI\nsteps:\n  - goal: Open Settings\n    max_steps: 3\n"
 
 
-class ClosableScriptedModel(ScriptedModel):
-    on_retry: object = None
-
-    def close(self) -> None:
-        pass
-
-
 def use_model(monkeypatch: pytest.MonkeyPatch, replies: list[Any]) -> None:
     """Swap the real LLM for canned replies, and make the agent skip its settle waits."""
-    monkeypatch.setattr(cli, "load_model", lambda model=None: ClosableScriptedModel(replies))
+    monkeypatch.setattr(cli, "load_model", lambda model=None: ScriptedModel(replies))
     fast = AgentSettings(settle_timeout=0, settle_interval=0, key_delay=0)
     monkeypatch.setattr(cli, "VisionAgent", partial(VisionAgent, settings=fast))
 
@@ -383,3 +377,41 @@ def test_edit_model_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     result = runner.invoke(app, ["edit", str(spec), "x"])
     assert result.exit_code == cli.EXIT_FAILED
     assert "model error" in result.output
+
+
+# --- web UI ------------------------------------------------------------------------------------
+
+
+def capture_server(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    import uvicorn  # noqa: PLC0415
+
+    started: dict[str, Any] = {}
+
+    def fake_run(application: Any, *, host: str, port: int, log_level: str) -> None:
+        started.update(app=application, host=host, port=port)
+        started["status"] = TestClient(application).get("/api/status")
+
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+    return started
+
+
+def test_serve_on_localhost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started = capture_server(monkeypatch)
+    args = ["serve", "-d", "sim", "--specs", str(tmp_path), "--port", "9999", "--no-open"]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert "TVPilot is running at http://localhost:9999/  " in result.output
+    assert started["host"] == "127.0.0.1"
+    assert started["status"].json()["has_screen"] is True
+
+
+def test_serve_beyond_localhost_needs_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = capture_server(monkeypatch)
+    args = ["serve", "-d", "sim", "--specs", str(tmp_path), "--host", "0.0.0.0", "--no-open"]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert "anyone with this URL can control the TV" in result.output
+    assert "http://0.0.0.0:8000/?token=" in result.output
+    assert started["status"].status_code == 401

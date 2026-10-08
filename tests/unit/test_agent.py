@@ -230,3 +230,19 @@ def test_screen_after_goal(tv: SimulatedTV, roku: RokuDevice) -> None:
     agent, _, _ = make_agent(tv, roku, [press("Select"), finish()])
     agent.achieve("Open StreamFlix")
     assert tv.screen is Screen.APP
+
+
+def test_agent_stops_on_request(tv: SimulatedTV, roku: RokuDevice) -> None:
+    model = ScriptedModel([press("Right"), press("Right")])
+    asked = iter([False, True])
+    agent = VisionAgent(
+        roku,
+        SimulatorFrameSource(tv),
+        model,
+        settings=FAST,
+        should_stop=lambda: next(asked),
+        sleep=lambda _: None,
+    )
+    result = agent.achieve("x")
+    assert result.message == "stopped"
+    assert len(result.turns) == 1

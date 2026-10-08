@@ -69,6 +69,16 @@ class AgentResult:
         return sum((turn.usage for turn in self.turns), Usage())
 
 
+@dataclass
+class _Navigation:
+    """What the agent remembers between turns of one goal."""
+
+    history: list[str] = field(default_factory=list)
+    unchanged: int = 0  # consecutive turns where keys did not change the screen
+    previous: Image.Image | None = None  # signature of the last screen acted on
+    pressed_last: bool = False
+
+
 class VisionAgent:
     def __init__(
         self,
@@ -78,6 +88,7 @@ class VisionAgent:
         *,
         settings: AgentSettings | None = None,
         on_turn: Callable[[AgentTurn], None] | None = None,
+        should_stop: Callable[[], bool] = lambda: False,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -86,75 +97,79 @@ class VisionAgent:
         self.model = model
         self.settings = settings or AgentSettings()
         self._on_turn = on_turn
+        self._should_stop = should_stop
         self._sleep = sleep
         self._clock = clock
 
     def achieve(self, goal: str, *, max_steps: int | None = None) -> AgentResult:
         """Navigate until the model reports the goal is visible, or a limit is hit."""
-        s = self.settings
-        limit = max_steps or s.max_steps
+        limit = max_steps or self.settings.max_steps
         result = AgentResult(goal, success=False, message="")
-        history: list[str] = []
-        unchanged = 0
-        previous = None
-        pressed_last = False
-
+        state = _Navigation()
         for index in range(1, limit + 1):
-            started = self._clock()
-            frame = self._stable_frame()
-            current = signature(frame)
-            notes: list[str] = []
-            if (
-                pressed_last
-                and previous is not None
-                and difference(previous, current) < CHANGE_THRESHOLD
-            ):
-                unchanged += 1
-                notes.append("The screen did not change after your last keys.")
-                if unchanged >= s.max_unchanged:
-                    return self._finish(
-                        result, False, f"the screen stopped changing for {unchanged} turns"
-                    )
-            else:
-                unchanged = 0
-            if is_blank(frame):
-                notes.append("The screen is black: it may be loading, or the TV may be off.")
-
-            image = encode_jpeg(frame, max_width=s.image_width, quality=s.jpeg_quality)
-            prompt = navigate_prompt(goal, index, limit, history[-s.history_turns :], notes)
-            try:
-                action, usage = self._ask(
-                    NAVIGATE_SYSTEM, prompt, image, ACTION_SCHEMA, AgentAction
-                )
-            except LLMError as e:
-                return self._finish(result, False, f"model error: {e}")
-
-            self._perform(action)
-            self._add_turn(
-                result,
-                AgentTurn(
-                    index=index,
-                    screenshot=image,
-                    observation=action.observation,
-                    reasoning=action.reasoning,
-                    action=action.summary(),
-                    duration=self._clock() - started,
-                    usage=usage,
-                    note=" ".join(notes),
-                ),
-            )
-            if action.action == "done":
-                return self._finish(result, True, action.reasoning or action.observation)
-            if action.action == "fail":
-                return self._finish(result, False, f"agent gave up: {action.reasoning}")
-            if result.usage.total > s.max_tokens:
-                return self._finish(result, False, f"token budget of {s.max_tokens} exceeded")
-
-            history.append(f"{index}. saw: {action.observation} | did: {action.summary()}")
-            previous = current
-            pressed_last = action.action == "press"
-
+            outcome = self._turn(goal, index, limit, result, state)
+            if outcome is not None:
+                success, message = outcome
+                return self._finish(result, success, message)
         return self._finish(result, False, f"goal not reached within {limit} turns")
+
+    def _turn(
+        self, goal: str, index: int, limit: int, result: AgentResult, state: "_Navigation"
+    ) -> tuple[bool, str] | None:
+        """One look-decide-act cycle. Returns ``(success, message)`` when navigation ends."""
+        s = self.settings
+        if self._should_stop():
+            return False, "stopped"
+        started = self._clock()
+        frame = self._stable_frame()
+        current = signature(frame)
+        notes: list[str] = []
+        if (
+            state.pressed_last
+            and state.previous is not None
+            and difference(state.previous, current) < CHANGE_THRESHOLD
+        ):
+            state.unchanged += 1
+            notes.append("The screen did not change after your last keys.")
+            if state.unchanged >= s.max_unchanged:
+                return False, f"the screen stopped changing for {state.unchanged} turns"
+        else:
+            state.unchanged = 0
+        if is_blank(frame):
+            notes.append("The screen is black: it may be loading, or the TV may be off.")
+
+        image = encode_jpeg(frame, max_width=s.image_width, quality=s.jpeg_quality)
+        prompt = navigate_prompt(goal, index, limit, state.history[-s.history_turns :], notes)
+        try:
+            action, usage = self._ask(NAVIGATE_SYSTEM, prompt, image, ACTION_SCHEMA, AgentAction)
+        except LLMError as e:
+            return False, f"model error: {e}"
+
+        self._perform(action)
+        self._add_turn(
+            result,
+            AgentTurn(
+                index=index,
+                screenshot=image,
+                observation=action.observation,
+                reasoning=action.reasoning,
+                action=action.summary(),
+                duration=self._clock() - started,
+                usage=usage,
+                note=" ".join(notes),
+            ),
+        )
+        if action.action in ("done", "fail"):
+            done = action.action == "done"
+            message = action.reasoning or action.observation
+            return done, message if done else f"agent gave up: {action.reasoning}"
+        if result.usage.total > s.max_tokens:
+            return False, f"token budget of {s.max_tokens} exceeded"
+
+        state.history.append(f"{index}. saw: {action.observation} | did: {action.summary()}")
+        state.previous = current
+        state.pressed_last = action.action == "press"
+        return None
 
     def _perform(self, action: AgentAction) -> None:
         if action.action == "wait":

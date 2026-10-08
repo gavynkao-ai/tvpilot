@@ -8,7 +8,7 @@ from typing import Any
 
 from tvpilot.devices.keys import LITERAL_PREFIX
 from tvpilot.record.recording import FrameRecord, KeyEvent
-from tvpilot.spec.models import PressStep, TestSpec, TypeStep, parse_spec
+from tvpilot.spec.models import PressStep, Step, TestSpec, TypeStep, parse_spec
 
 REPEAT_GAP = 1.0  # same-key presses closer together than this become one step with ``repeat``
 RESPONSE_TIME = 0.5  # screen changes this soon after a key are the UI reacting, not loading
@@ -90,15 +90,18 @@ def _step(group: Sequence[KeyEvent]) -> dict[str, Any]:
     return step
 
 
+def step_keys(step: Step) -> list[str]:
+    """The keys one step sends (none for steps other than ``press`` and ``type``)."""
+    if isinstance(step, PressStep):
+        return [step.press] * step.repeat
+    if isinstance(step, TypeStep):
+        return [LITERAL_PREFIX + char for char in step.type]
+    return []
+
+
 def key_sequence(spec: TestSpec) -> list[str]:
     """Every key the spec's ``press`` and ``type`` steps send, in order."""
-    keys: list[str] = []
-    for step in spec.steps:
-        if isinstance(step, PressStep):
-            keys.extend([step.press] * step.repeat)
-        elif isinstance(step, TypeStep):
-            keys.extend(LITERAL_PREFIX + char for char in step.type)
-    return keys
+    return [key for step in spec.steps for key in step_keys(step)]
 
 
 def describe_keys(keys: Sequence[str]) -> str:

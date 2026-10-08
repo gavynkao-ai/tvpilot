@@ -13,6 +13,7 @@ from tvpilot.generate import (
     spec_from_events,
 )
 from tvpilot.generate.from_keys import describe_keys
+from tvpilot.generate.llm import apply_waits
 from tvpilot.llm import ScriptedModel
 from tvpilot.record import FrameRecord, KeyEvent, Recorder, Recording
 from tvpilot.spec import dump_spec, load_spec, parse_spec
@@ -236,3 +237,46 @@ def test_type_step_in_generated_specs(tmp_path: Path) -> None:
     reply = spec_reply({"type": "ab"})
     generated = generate_spec(make_recording(tmp_path, keys), ScriptedModel([reply]))
     assert isinstance(generated.spec.steps[0], TypeStep)
+
+
+def test_measured_waits_replace_the_models() -> None:
+    draft = parse_spec(
+        {
+            "name": "d",
+            "steps": [
+                {"press": "Right", "repeat": 2},
+                {"press": "Select"},
+                {"wait": 2.5},
+                {"press": "Play"},
+            ],
+        }
+    )
+    model_spec = parse_spec(
+        {
+            "name": "m",
+            "steps": [
+                {"press": "Right"},
+                {"wait": 9},  # the model's own wait: dropped
+                {"press": "Right"},
+                {"press": "Select", "name": "Open"},
+                {"assert_screen": "App is open"},
+                {"press": "Play"},
+            ],
+        }
+    )
+    merged = apply_waits(model_spec, draft)
+    assert [step.label() for step in merged.steps] == [
+        "press Right",
+        "press Right",
+        "Open",
+        "wait 2.5s",  # right after the key that started loading, before the checkpoint
+        "assert screen: App is open",
+        "press Play",
+    ]
+    assert merged.name == "m"
+
+
+def test_wait_inside_a_grouped_step_goes_after_it() -> None:
+    draft = parse_spec({"name": "d", "steps": [{"press": "Down"}, {"wait": 3}, {"press": "Down"}]})
+    model_spec = parse_spec({"name": "m", "steps": [{"press": "Down", "repeat": 2}]})
+    assert [s.label() for s in apply_waits(model_spec, draft).steps] == ["press Down x2", "wait 3s"]

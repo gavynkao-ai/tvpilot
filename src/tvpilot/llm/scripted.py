@@ -6,7 +6,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from tvpilot.llm.base import Completion, LLMError, Usage
+from tvpilot.llm.base import Completion, LLMError, RetryCallback, Usage
 
 
 @dataclass(frozen=True)
@@ -26,10 +26,15 @@ class ScriptedModel:
         self._replies = deque(replies)
         self._usage = usage
         self.calls: list[ModelCall] = []
+        self.on_retry: RetryCallback | None = None
+        self.closed = False
 
     @property
     def name(self) -> str:
         return "scripted"
+
+    def close(self) -> None:
+        self.closed = True
 
     def complete(
         self,

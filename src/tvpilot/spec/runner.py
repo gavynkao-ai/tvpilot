@@ -47,6 +47,7 @@ class StepResult:
 class RunResult:
     spec_name: str
     steps: list[StepResult] = field(default_factory=list)
+    stopped: bool = False  # stopped on request before all steps ran
 
     @property
     def passed(self) -> bool:
@@ -85,9 +86,11 @@ class Runner:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         on_step: Callable[[StepResult], None] | None = None,
+        should_stop: Callable[[], bool] = lambda: False,
     ) -> None:
         self.device = device
         self.agent = agent
+        self._should_stop = should_stop
         self.screen = screen or (agent.screen if agent else None)
         self._sleep = sleep
         self._clock = clock
@@ -97,8 +100,13 @@ class Runner:
         result = RunResult(spec.name)
         failed = False
         for index, step in enumerate(spec.steps, start=1):
+            if not failed and self._should_stop():
+                result.stopped = failed = True
             if failed:
-                self._record(result, StepResult(index, step.label(), StepStatus.SKIPPED))
+                message = "stopped" if result.stopped else ""
+                self._record(
+                    result, StepResult(index, step.label(), StepStatus.SKIPPED, 0.0, message)
+                )
                 continue
             start = self._clock()
             agent: AgentResult | None = None

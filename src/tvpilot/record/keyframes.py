@@ -5,7 +5,10 @@ from itertools import pairwise
 
 from tvpilot.record.recording import FrameRecord
 
-SETTLE_SECONDS = 0.4
+# A frame counts as settled only if the screen then stayed unchanged this long. It must be well
+# above the recorder's capture interval (~0.25-0.4s), or every frame of a loading animation would
+# look settled and the model would write checkpoints for screens that never stay put.
+SETTLE_SECONDS = 0.75
 
 
 def select_keyframes(

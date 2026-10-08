@@ -4,7 +4,7 @@ description: >
   Run with: tvpilot run examples/specs/launch_app.yaml --device sim
 steps:
   - launch: tubeview
-  - wait: 0.5
+  - wait: 2  # apps take a moment to load; keys sent while loading are ignored
   - assert_app: TubeView
   - press: Play
   - press: Back

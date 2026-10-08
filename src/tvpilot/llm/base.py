@@ -1,6 +1,6 @@
 """The interface every LLM provider implements."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -47,3 +47,15 @@ class VisionModel(Protocol):
     ) -> Completion:
         """Send one user turn (text plus JPEG images) and return the reply."""
         ...
+
+
+RetryCallback = Callable[[float, str], None]
+"""Called with (seconds to wait, reason) before the client retries a request."""
+
+
+class ManagedModel(VisionModel, Protocol):
+    """A model owned by the app: it reports retries and must be closed after use."""
+
+    on_retry: RetryCallback | None
+
+    def close(self) -> None: ...

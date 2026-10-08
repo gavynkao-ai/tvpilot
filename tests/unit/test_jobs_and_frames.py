@@ -1,0 +1,135 @@
+import threading
+import time
+from typing import Any
+
+import pytest
+from PIL import Image
+
+from tvpilot.video import FrameError
+from tvpilot.video.shared import LatestFrame
+from tvpilot.web import jobs as jobs_module
+from tvpilot.web.jobs import JobBusyError, JobManager
+
+# --- JobManager -------------------------------------------------------------------------------
+
+
+def test_job_lifecycle_and_events() -> None:
+    manager = JobManager()
+    assert manager.replay_cursor() == 0
+
+    def body(job: Any, publish: Any) -> dict[str, Any]:
+        publish({"type": "log", "message": "working"})
+        return {"status": "passed", "summary": "ok"}
+
+    job = manager.start("run", "Test", body)
+    manager.wait()
+    events = manager.events_since(0)
+    assert [e["type"] for e in events] == ["job_started", "log", "job_finished"]
+    assert [e["id"] for e in events] == [0, 1, 2]
+    assert events[-1]["job"]["status"] == "passed"
+    assert job.status == "passed"
+    assert manager.replay_cursor() == 0
+    assert manager.events_since(3) == []
+    assert not manager.stop()
+
+
+def test_only_one_job_at_a_time() -> None:
+    manager = JobManager()
+    gate = threading.Event()
+
+    def held(job: Any, publish: Any) -> dict[str, Any]:
+        gate.wait(5)
+        return {"status": "passed"}
+
+    manager.start("run", "A", held)
+    with pytest.raises(JobBusyError):
+        manager.start("run", "B", lambda job, publish: {"status": "passed"})
+    assert manager.stop()
+    assert manager.current is not None
+    assert manager.current.stop_requested.is_set()
+    gate.set()
+    manager.wait()
+
+
+def test_crashing_job_is_reported(capsys: pytest.CaptureFixture[str]) -> None:
+    manager = JobManager()
+
+    def boom(job: Any, publish: Any) -> dict[str, Any]:
+        raise RuntimeError("bad things")
+
+    manager.start("run", "Crash", boom)
+    manager.wait()
+    final = manager.events_since(0)[-1]
+    assert final["status"] == "error"
+    assert final["message"] == "RuntimeError: bad things"
+    assert "Traceback" in capsys.readouterr().err
+
+
+def test_old_events_are_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(jobs_module, "MAX_EVENTS", 3)
+    manager = JobManager()
+    for n in range(5):
+        manager.publish({"type": "log", "message": str(n)})
+    assert [e["message"] for e in manager.events_since(0)] == ["2", "3", "4"]
+    assert manager.next_event_id == 5
+
+
+def test_waiting_for_events() -> None:
+    manager = JobManager()
+    threading.Timer(0.05, manager.publish, [{"type": "log"}]).start()
+    started = time.monotonic()
+    assert len(manager.events_since(0, timeout=2)) == 1
+    assert time.monotonic() - started < 1
+
+
+# --- LatestFrame ------------------------------------------------------------------------------
+
+
+class Counter:
+    """A source whose frames get brighter with every capture."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.fail = False
+
+    def capture(self) -> Image.Image:
+        if self.fail:
+            raise FrameError("no signal")
+        self.count += 1
+        return Image.new("L", (4, 4), min(255, self.count))
+
+
+def test_capture_returns_a_frame_taken_after_the_call() -> None:
+    source = Counter()
+    with LatestFrame(source, fps=50) as shared:
+        time.sleep(0.1)
+        before = source.count
+        level = shared.capture().getpixel((0, 0))
+        assert isinstance(level, int)
+        assert level > before  # newer than anything captured before the call
+        latest = shared.latest().getpixel((0, 0))
+        assert isinstance(latest, int)
+        assert latest >= level
+
+
+def test_without_thread_reads_directly() -> None:
+    source = Counter()
+    shared = LatestFrame(source)
+    assert shared.capture().getpixel((0, 0)) == 1
+    assert shared.latest().getpixel((0, 0)) == 1  # cached
+    assert source.count == 1
+
+
+def test_errors_surface_only_without_a_good_frame() -> None:
+    source = Counter()
+    source.fail = True
+    shared = LatestFrame(source)
+    with pytest.raises(FrameError):
+        shared.capture()
+    source.fail = False
+    shared.capture()
+    with LatestFrame(source, fps=50) as running:
+        running.capture()
+        source.fail = True
+        time.sleep(0.05)
+        assert running.capture() is not None  # keeps serving the last good frame

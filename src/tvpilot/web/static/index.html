@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TVPilot</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='6' width='26' height='17' rx='3' fill='%235b4be0'/%3E%3Cpath d='M11 27h10' stroke='%235b4be0' stroke-width='3' stroke-linecap='round'/%3E%3Cpath d='M14 11l6 3.5-6 3.5z' fill='white'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/static/app.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <svg viewBox="0 0 32 32" aria-hidden="true">
+          <rect x="3" y="6" width="26" height="17" rx="3" />
+          <path class="stand" d="M11 27h10" />
+          <path class="play" d="M14 11l6 3.5-6 3.5z" />
+        </svg>
+        <span>TVPilot</span>
+      </div>
+      <div class="device" id="device" title="Device"></div>
+      <div class="status">
+        <span id="status-pill" class="pill">Connecting…</span>
+        <button id="stop" class="btn danger small" hidden>Stop</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="stage" aria-label="TV">
+        <div
+          id="screen-wrap"
+          class="screen-wrap"
+          tabindex="0"
+          aria-label="TV screen. Focus it to use your keyboard as the remote."
+        >
+          <img id="screen" alt="Live picture of the TV screen" />
+          <div id="no-screen" class="screen-message" hidden>
+            No screen source. Start <code>tvpilot serve</code> with <code>--screen</code> to
+            see the TV here.
+          </div>
+          <div id="rec-badge" class="rec-badge" hidden>REC</div>
+        </div>
+        <p class="hint" id="kbd-hint">
+          Click the screen, then use <kbd>←</kbd><kbd>↑</kbd><kbd>→</kbd><kbd>↓</kbd>
+          <kbd>Enter</kbd> OK · <kbd>Backspace</kbd> Back · <kbd>H</kbd> Home ·
+          <kbd>Space</kbd> Play
+        </p>
+
+        <div class="remote" id="remote">
+          <div class="group nav">
+            <button class="key" data-key="Back" aria-label="Back">
+              <svg viewBox="0 0 24 24"><path d="M10 6l-6 6 6 6M4 12h11a5 5 0 0 1 0 10h-2" /></svg>
+              Back
+            </button>
+            <button class="key" data-key="Home" aria-label="Home">
+              <svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7M6 9.5V20h12V9.5" /></svg>
+              Home
+            </button>
+            <button class="key" data-key="Info" aria-label="Options">✱ Options</button>
+            <button class="key" data-key="Search" aria-label="Search">Search</button>
+          </div>
+          <div class="dpad">
+            <button class="key arrow up" data-key="Up" aria-label="Up">
+              <svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6" /></svg>
+            </button>
+            <button class="key arrow left" data-key="Left" aria-label="Left">
+              <svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" /></svg>
+            </button>
+            <button class="key ok" data-key="Select" aria-label="OK">OK</button>
+            <button class="key arrow right" data-key="Right" aria-label="Right">
+              <svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" /></svg>
+            </button>
+            <button class="key arrow down" data-key="Down" aria-label="Down">
+              <svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" /></svg>
+            </button>
+          </div>
+          <div class="group media">
+            <button class="key" data-key="Rev" aria-label="Rewind">
+              <svg viewBox="0 0 24 24"><path d="M11 6L4 12l7 6zM20 6l-7 6 7 6z" class="fill" /></svg>
+            </button>
+            <button class="key" data-key="Play" aria-label="Play or pause">
+              <svg viewBox="0 0 24 24"><path d="M7 5l11 7-11 7z" class="fill" /></svg>
+            </button>
+            <button class="key" data-key="Fwd" aria-label="Fast forward">
+              <svg viewBox="0 0 24 24"><path d="M13 6l7 6-7 6zM4 6l7 6-7 6z" class="fill" /></svg>
+            </button>
+            <button class="key" data-key="VolumeDown" aria-label="Volume down">Vol −</button>
+            <button class="key" data-key="VolumeMute" aria-label="Mute">Mute</button>
+            <button class="key" data-key="VolumeUp" aria-label="Volume up">Vol +</button>
+          </div>
+          <form id="type-form" class="type-form">
+            <label for="type-text" class="sr-only">Type text on the TV</label>
+            <input id="type-text" type="text" placeholder="Type text on the TV" autocomplete="off" />
+            <button class="btn" type="submit">Send</button>
+          </form>
+        </div>
+      </section>
+
+      <section class="panel" aria-label="Tests">
+        <div class="tabs" role="tablist">
+          <button role="tab" id="tab-run" aria-controls="panel-run" aria-selected="true">Run</button>
+          <button role="tab" id="tab-goal" aria-controls="panel-goal" aria-selected="false">Goal</button>
+          <button role="tab" id="tab-record" aria-controls="panel-record" aria-selected="false">Record</button>
+        </div>
+
+        <div class="tabpanel" id="panel-run" role="tabpanel" aria-labelledby="tab-run">
+          <div class="field-row">
+            <label for="spec-select" class="sr-only">Spec file</label>
+            <select id="spec-select"></select>
+          </div>
+          <label for="spec-text" class="sr-only">Spec YAML</label>
+          <textarea id="spec-text" class="code" spellcheck="false" placeholder="name: My test&#10;steps:&#10;  - press: Home"></textarea>
+          <div class="actions">
+            <button id="save-spec" class="btn" disabled>Save</button>
+            <button id="run-spec" class="btn primary">Run</button>
+          </div>
+        </div>
+
+        <div class="tabpanel" id="panel-goal" role="tabpanel" aria-labelledby="tab-goal" hidden>
+          <label for="goal-text">What should the agent do?</label>
+          <textarea id="goal-text" rows="3" placeholder="Open Settings > Display > Picture mode and select Movie"></textarea>
+          <div class="actions">
+            <label class="inline" for="goal-steps">Max turns <input id="goal-steps" type="number" min="1" max="100" value="15" /></label>
+            <button id="run-goal" class="btn primary">Start</button>
+          </div>
+        </div>
+
+        <div class="tabpanel" id="panel-record" role="tabpanel" aria-labelledby="tab-record" hidden>
+          <p class="muted">
+            Start recording, operate the TV with the remote on the left, then stop. TVPilot turns
+            the session into a spec and saves it next to your other specs.
+          </p>
+          <div class="field-grid">
+            <label for="record-name">Spec name <span class="muted">(optional)</span></label>
+            <input id="record-name" type="text" placeholder="Picture mode to Movie" />
+            <label for="record-style">Style</label>
+            <select id="record-style">
+              <option value="">Automatic</option>
+              <option value="exact">Exact keys + checkpoints</option>
+              <option value="goals">Vision goals</option>
+            </select>
+          </div>
+          <label class="inline"><input id="record-ai" type="checkbox" checked /> Use AI to name steps and add checkpoints</label>
+          <div class="actions">
+            <button id="record-start" class="btn danger">Start recording</button>
+            <button id="record-stop" class="btn primary" hidden>Stop and write spec</button>
+          </div>
+        </div>
+
+        <div class="activity">
+          <div class="activity-head">
+            <h2>Activity</h2>
+            <span id="conn" class="conn" title="Live updates"></span>
+          </div>
+          <ol id="feed" class="feed" aria-live="polite">
+            <li class="empty">Run a spec, start a goal, or record a session.</li>
+          </ol>
+        </div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast" role="alert" hidden></div>
+    <script type="module" src="/static/app.js"></script>
+  </body>
+</html>

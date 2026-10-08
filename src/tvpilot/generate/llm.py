@@ -5,13 +5,18 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from tvpilot.generate.from_keys import describe_keys, key_sequence, spec_from_events
+from tvpilot.generate.from_keys import (
+    describe_keys,
+    key_sequence,
+    spec_from_events,
+    step_keys,
+)
 from tvpilot.llm.base import LLMError, Usage, VisionModel
 from tvpilot.llm.jsonutil import extract_json_object
 from tvpilot.record.keyframes import select_keyframes
 from tvpilot.record.recording import Recording
 from tvpilot.spec.dump import dump_spec, step_to_dict
-from tvpilot.spec.models import SpecError, TestSpec, parse_spec
+from tvpilot.spec.models import SpecError, Step, TestSpec, WaitStep, parse_spec
 from tvpilot.video.frames import encode_jpeg
 
 Style = Literal["exact", "goals"]
@@ -43,7 +48,9 @@ that were pressed with their times.
 Rules for assert_screen checkpoints: add one after each meaningful milestone (a new screen \
 opened, a setting changed, playback started). Make each one specific and checkable from a \
 single screenshot: name the visible screen, menu path, focused item, or value, using the exact \
-text shown on screen. Do not add a checkpoint for every key.
+text shown on screen. Only describe screens that have settled: never a loading screen, a \
+spinner, or an animation, because the check runs after the screen stops changing. Do not add a \
+checkpoint for every key.
 
 Name the spec after what the user accomplished. Reply with a single JSON object only."""
 
@@ -51,8 +58,8 @@ STYLE_RULES: dict[Style, str] = {
     "exact": (
         "Style: exact. The press and type steps must reproduce the recorded keys exactly, in "
         "order, with nothing added or removed. Group identical consecutive keys with 'repeat'. "
-        "Use exactly the given waits (they cover loading screens); add no others. Give press "
-        "steps short names saying what they do, and add "
+        "Leave out wait steps: the measured waits are added for you after the keys that cause "
+        "loading. Give press steps short names saying what they do, and add "
         "assert_screen checkpoints between them."
     ),
     "goals": (
@@ -143,7 +150,7 @@ def generate_spec(
 
     fallback_name = name or f"Recorded: {recording.name}"
     try:
-        return _ask_for_spec(model, GENERATE_SYSTEM, prompt, images, check)
+        generated = _ask_for_spec(model, GENERATE_SYSTEM, prompt, images, check)
     except _RejectedError as e:
         if style != "exact":
             raise
@@ -152,6 +159,39 @@ def generate_spec(
             e.usage,
             note=f"used the recorded keys without AI checkpoints ({e})",
         )
+    if style == "exact":
+        draft = spec_from_events(recording.events, name="draft", frames=recording.frames)
+        generated = Generated(apply_waits(generated.spec, draft), generated.usage)
+    return generated
+
+
+def apply_waits(spec: TestSpec, draft: TestSpec) -> TestSpec:
+    """Put the measured waits of ``draft`` into ``spec`` (whose keys match the draft).
+
+    The model's own waits are dropped. Each measured wait goes right after the step that sends
+    the key it follows, so any checkpoint the model placed after that step runs once the screen
+    has finished loading, not during it.
+    """
+    waits: dict[int, float] = {}
+    sent = 0
+    for step in draft.steps:
+        if isinstance(step, WaitStep):
+            waits[sent] = step.wait
+        else:
+            sent += len(step_keys(step))
+    steps: list[Step] = []
+    sent = 0
+    for step in spec.steps:
+        if isinstance(step, WaitStep):
+            continue
+        steps.append(step)
+        keys = len(step_keys(step))
+        if keys:
+            due = [waits[k] for k in range(sent + 1, sent + keys + 1) if k in waits]
+            sent += keys
+            if due:
+                steps.append(WaitStep(wait=max(due)))
+    return spec.model_copy(update={"steps": steps})
 
 
 def edit_spec(spec: TestSpec, instruction: str, model: VisionModel) -> Generated:
@@ -242,7 +282,7 @@ def _generation_prompt(
         if style == "exact":
             exact = spec_from_events(recording.events, name="draft", frames=recording.frames)
             lines.append(
-                "The same keys as steps, with the pauses worth keeping:\n"
+                "The same keys grouped into steps (waits shown for context only):\n"
                 + json.dumps([step_to_dict(step) for step in exact.steps])
             )
     else:

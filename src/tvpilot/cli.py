@@ -1,7 +1,10 @@
 """Command-line entry point: ``tvpilot``."""
 
 import difflib
+import secrets
 import tempfile
+import threading
+import webbrowser
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -443,6 +446,59 @@ def edit(
         raise typer.Exit
     _write_spec(edited.spec, spec_file)
     typer.secho(f"Saved {spec_file}", fg=typer.colors.GREEN)
+
+
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+@app.command()
+def serve(
+    device: DeviceOption,
+    screen: ScreenOption = None,
+    model: ModelOption = None,
+    specs: Annotated[
+        Path, typer.Option(help="Directory of specs to list, edit, and save recordings into.")
+    ] = Path("."),
+    host: Annotated[
+        str, typer.Option(help="Address to listen on. Anything but localhost requires a token.")
+    ] = "127.0.0.1",
+    port: Annotated[int, typer.Option(help="Port to listen on.")] = 8000,
+    open_browser: Annotated[
+        bool, typer.Option("--open/--no-open", help="Open the browser.")
+    ] = True,
+) -> None:
+    """Open the web UI: live screen, remote, runs, goals, and recording."""
+    import uvicorn  # noqa: PLC0415 - only needed for this command
+
+    from tvpilot.video.shared import LatestFrame  # noqa: PLC0415
+    from tvpilot.web import WebState, create_app  # noqa: PLC0415
+
+    token = None if host in LOOPBACK_HOSTS else secrets.token_urlsafe(16)
+    try:
+        with _open_session(device, screen) as session, ExitStack() as stack:
+            shared = stack.enter_context(LatestFrame(session.screen)) if session.screen else None
+            state = WebState(
+                device=session.device,
+                device_label=device,
+                screen=shared,
+                specs_dir=specs.resolve(),
+                model_factory=lambda: load_model(model=model),
+                describe=session.describe,
+                token=token,
+            )
+            url = f"http://{'localhost' if host in LOOPBACK_HOSTS else host}:{port}/"
+            if token:
+                url += f"?token={token}"
+                typer.secho(
+                    "Listening beyond localhost: anyone with this URL can control the TV.",
+                    fg=typer.colors.YELLOW,
+                )
+            typer.secho(f"TVPilot is running at {url}  (Ctrl+C to stop)", bold=True)
+            if open_browser:
+                threading.Timer(1.0, webbrowser.open, [url]).start()
+            uvicorn.run(create_app(state), host=host, port=port, log_level="warning")
+    except FrameError as e:
+        raise _fail(str(e)) from e
 
 
 @app.command()
