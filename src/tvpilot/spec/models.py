@@ -1,0 +1,185 @@
+"""Test spec schema and YAML loading.
+
+A spec is a named list of steps. Each step is a mapping with exactly one *action* key, plus
+optional settings for that action::
+
+    name: Launch an app
+    steps:
+      - press: Home
+      - press: Down
+        repeat: 2
+      - launch: TubeView
+      - wait: 1.5
+      - assert_app: TubeView
+"""
+
+from pathlib import Path
+from typing import Annotated, Any, ClassVar, Literal
+
+import yaml
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    Tag,
+    ValidationError,
+    field_validator,
+)
+from pydantic_core import ErrorDetails
+
+from tvpilot.devices.keys import normalize_key
+
+
+class SpecError(Exception):
+    """A spec file could not be read or failed validation."""
+
+
+class _Step(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    action: ClassVar[str]
+    name: str | None = Field(default=None, description="Optional label shown in reports.")
+
+    def label(self) -> str:
+        return self.name or self.describe()
+
+    def describe(self) -> str:
+        raise NotImplementedError
+
+
+class PressStep(_Step):
+    """Press a remote key, optionally several times."""
+
+    action: ClassVar[str] = "press"
+    press: str
+    repeat: int = Field(default=1, ge=1, le=100)
+    interval: float = Field(default=0.3, ge=0, description="Seconds between repeated presses.")
+
+    @field_validator("press")
+    @classmethod
+    def _known_key(cls, value: str) -> str:
+        return normalize_key(value)
+
+    def describe(self) -> str:
+        return f"press {self.press}" + (f" x{self.repeat}" if self.repeat > 1 else "")
+
+
+class WaitStep(_Step):
+    """Pause for a number of seconds."""
+
+    action: ClassVar[str] = "wait"
+    wait: float = Field(gt=0, le=3600)
+
+    def describe(self) -> str:
+        return f"wait {self.wait:g}s"
+
+
+class LaunchStep(_Step):
+    """Launch an app by ID or (partial) name."""
+
+    action: ClassVar[str] = "launch"
+    launch: str = Field(min_length=1)
+
+    def describe(self) -> str:
+        return f"launch {self.launch}"
+
+
+class TypeStep(_Step):
+    """Type text into the focused on-screen keyboard."""
+
+    action: ClassVar[str] = "type"
+    type: str = Field(min_length=1)
+
+    def describe(self) -> str:
+        return f"type {self.type!r}"
+
+
+class AssertAppStep(_Step):
+    """Check which app is in the foreground, by ID or name."""
+
+    action: ClassVar[str] = "assert_app"
+    assert_app: str = Field(min_length=1)
+
+    def describe(self) -> str:
+        return f"assert app is {self.assert_app}"
+
+
+STEP_TYPES: tuple[type[_Step], ...] = (PressStep, WaitStep, LaunchStep, TypeStep, AssertAppStep)
+ACTIONS = tuple(step.action for step in STEP_TYPES)
+
+
+def _step_action(value: Any) -> str | None:
+    if isinstance(value, _Step):
+        return value.action
+    if isinstance(value, dict):
+        found = [action for action in ACTIONS if action in value]
+        if len(found) == 1:
+            return found[0]
+    return None
+
+
+Step = Annotated[
+    Annotated[PressStep, Tag("press")]
+    | Annotated[WaitStep, Tag("wait")]
+    | Annotated[LaunchStep, Tag("launch")]
+    | Annotated[TypeStep, Tag("type")]
+    | Annotated[AssertAppStep, Tag("assert_app")],
+    Discriminator(
+        _step_action,
+        custom_error_type="invalid_step",
+        custom_error_message=f"a step needs exactly one action: {', '.join(ACTIONS)}",
+    ),
+]
+
+
+class TestSpec(BaseModel):
+    """A named, ordered list of steps."""
+
+    __test__: ClassVar[bool] = False  # not a pytest test class
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: Literal[1] = 1
+    name: str = Field(min_length=1)
+    description: str = ""
+    steps: list[Step] = Field(min_length=1)
+
+
+def load_spec(path: Path) -> TestSpec:
+    """Read and validate a YAML spec file.
+
+    Raises:
+        SpecError: with a readable, step-numbered message.
+    """
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except OSError as e:
+        raise SpecError(f"{path}: {e.strerror}") from e
+    except yaml.YAMLError as e:
+        raise SpecError(f"{path}: invalid YAML: {e}") from e
+    return parse_spec(data, source=str(path))
+
+
+def parse_spec(data: Any, *, source: str = "spec") -> TestSpec:
+    if not isinstance(data, dict):
+        raise SpecError(f"{source}: expected a mapping with 'name' and 'steps'")
+    try:
+        return TestSpec.model_validate(data)
+    except ValidationError as e:
+        problems = "\n".join(f"  - {_format_error(error)}" for error in e.errors())
+        raise SpecError(f"{source}: invalid spec\n{problems}") from e
+
+
+def _format_error(error: ErrorDetails) -> str:
+    match error["loc"]:
+        case ("steps", int(index), *rest):
+            where = f"step {index + 1}"
+            path = [str(part) for part in rest]
+            if path and path[0] in ACTIONS:  # drop the union tag pydantic adds
+                path = path[1:]
+            if path:
+                where += f" ({'.'.join(path)})"
+        case loc:
+            where = ".".join(str(part) for part in loc) or "spec"
+    return f"{where}: {error['msg']}"

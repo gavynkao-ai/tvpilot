@@ -1,0 +1,10 @@
+name: Launch an app and return home
+description: >
+  Launch an app by name, check it is in front, then go back to the home screen.
+  Run with: tvpilot run examples/specs/launch_app.yaml --device sim
+steps:
+  - launch: tubeview
+  - wait: 0.5
+  - assert_app: TubeView
+  - press: Play
+  - press: Back

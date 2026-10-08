@@ -1,0 +1,19 @@
+name: Set picture mode to Vivid
+description: >
+  Navigate Settings > Display > Picture mode on the simulated TV and choose Vivid.
+  Run with: tvpilot run examples/specs/picture_mode.yaml --device sim
+steps:
+  - press: Home
+  - name: Move focus to the Settings tile
+    press: Down
+  - press: Right
+  - press: Select
+  - name: Open Display
+    press: Down
+  - press: Select
+  - name: Open Picture mode
+    press: Select
+  - press: Down
+  - name: Choose Vivid
+    press: Select
+  - press: Home
