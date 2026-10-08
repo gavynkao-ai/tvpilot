@@ -77,7 +77,8 @@ function render() {
   }
   $("#record-start").hidden = state.recording;
   $("#record-stop").hidden = !state.recording;
-  $("#save-spec").disabled = !state.specPath;
+  $("#save-spec").disabled = !$("#spec-text").value.trim();
+  $("#save-spec").textContent = state.specPath ? "Save" : "Save as…";
 }
 
 // --- screen and remote -----------------------------------------------------------------------
@@ -192,16 +193,23 @@ async function openSpec(path) {
 }
 
 function setUpSpecs() {
+  $("#spec-text").addEventListener("input", render);
   $("#spec-select").addEventListener("change", (event) =>
     openSpec(event.target.value).catch((error) => toast(error.message)),
   );
   $("#save-spec").addEventListener("click", async () => {
+    if (!state.specPath) {
+      const name = window.prompt("Save as (a .yaml file in the specs folder):", "new-spec.yaml");
+      if (!name) return;
+      state.specPath = name.endsWith(".yaml") || name.endsWith(".yml") ? name : `${name}.yaml`;
+    }
     try {
       const saved = await api(`/api/specs/${encodeURI(state.specPath)}`, {
         method: "PUT",
         body: JSON.stringify({ text: $("#spec-text").value }),
       });
       toast(`Saved ${saved.path} (${saved.steps} steps)`);
+      await loadSpecList(saved.path);
     } catch (error) {
       toast(error.message);
     }
@@ -388,6 +396,142 @@ function connectEvents() {
   source.onmessage = (message) => handle(JSON.parse(message.data));
 }
 
+// --- chat ------------------------------------------------------------------------------------
+
+const chatLog = () => $("#chat-log");
+
+/** Line diff (longest common subsequence) between two texts, for previewing spec changes. */
+function lineDiff(before, after) {
+  const a = before.replace(/\n$/, "").split("\n");
+  const b = after.replace(/\n$/, "").split("\n");
+  const n = a.length;
+  const m = b.length;
+  const lcs = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      lcs[i][j] = a[i] === b[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+    }
+  }
+  const lines = [];
+  let i = 0;
+  let j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && a[i] === b[j]) {
+      lines.push(["same", a[i++]]);
+      j++;
+    } else if (j < m && (i === n || lcs[i][j + 1] >= lcs[i + 1][j])) {
+      lines.push(["add", b[j++]]);
+    } else {
+      lines.push(["del", a[i++]]);
+    }
+  }
+  return lines;
+}
+
+function diffBlock(before, after) {
+  const pre = el("pre", { class: "diff" });
+  for (const [kind, line] of lineDiff(before, after)) {
+    const prefix = { add: "+ ", del: "- ", same: "  " }[kind];
+    pre.append(el("span", { class: kind, text: `${prefix}${line}\n` }));
+  }
+  return pre;
+}
+
+function actionCard(action) {
+  const card = el("div", { class: "action-card" });
+  const buttons = el("div", { class: "buttons" });
+  const confirm = (label, run) => {
+    const button = el("button", { class: "btn primary small", type: "button", text: label });
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await run();
+        buttons.replaceWith(el("div", { class: "done", text: "Done." }));
+      } catch (error) {
+        button.disabled = false;
+        toast(error.message);
+      }
+    });
+    buttons.append(button);
+  };
+
+  if (action.type === "goal") {
+    card.append(el("div", { class: "what", text: `Run the agent: ${action.goal}` }));
+    confirm("Run goal", () => post("/api/goal", { text: action.goal, max_steps: action.max_steps }));
+  } else if (action.type === "press") {
+    card.append(el("div", { class: "what", text: `Press ${action.keys.join(", ")}` }));
+    confirm("Press", () => post("/api/press", { keys: action.keys }));
+  } else if (action.type === "spec") {
+    const current = $("#spec-text").value;
+    card.append(el("div", { class: "what", text: action.summary }));
+    const before = action.before ?? current;
+    card.append(before.trim() ? diffBlock(before, action.yaml) : el("pre", { class: "diff", text: action.yaml }));
+    confirm("Apply to editor", async () => {
+      $("#spec-text").value = action.yaml;
+      if (!current.trim()) state.specPath = null; // a new spec: Save asks for a name
+      selectTab($("#tab-run"));
+      render();
+    });
+  }
+  card.append(buttons);
+  return card;
+}
+
+function addMessage(role, text, action = null) {
+  chatLog().querySelector(".chat-hint")?.remove();
+  const item = el("li", { class: `msg ${role}`, text });
+  if (action) item.append(actionCard(action));
+  chatLog().append(item);
+  chatLog().scrollTop = chatLog().scrollHeight;
+  return item;
+}
+
+async function sendChat(message) {
+  const text = message.trim();
+  if (!text) return;
+  addMessage("user", text);
+  const typing = addMessage("assistant typing", "");
+  $("#chat-send").disabled = true;
+  try {
+    const reply = await post("/api/chat", { message: text, spec_text: $("#spec-text").value || null });
+    typing.remove();
+    addMessage("assistant", reply.reply, reply.action);
+  } catch (error) {
+    typing.remove();
+    addMessage("error", error.message);
+  } finally {
+    $("#chat-send").disabled = false;
+  }
+}
+
+function setUpChat() {
+  const input = $("#chat-input");
+  $("#chat-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const message = input.value;
+    input.value = "";
+    sendChat(message);
+  });
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      $("#chat-form").requestSubmit();
+    }
+  });
+  for (const chip of document.querySelectorAll(".chat-hint .chip")) {
+    chip.addEventListener("click", () => sendChat(chip.textContent));
+  }
+  $("#chat-clear").addEventListener("click", async () => {
+    await api("/api/chat", { method: "DELETE" }).catch((e) => toast(e.message));
+    chatLog().replaceChildren();
+  });
+}
+
+async function loadChat() {
+  const { messages } = await api("/api/chat");
+  for (const message of messages) addMessage(message.role, message.text, message.action);
+}
+
 // --- start -----------------------------------------------------------------------------------
 
 let selectTab;
@@ -397,12 +541,14 @@ async function main() {
   setUpRemote();
   setUpSpecs();
   setUpRecording();
+  setUpChat();
   try {
     const status = await api("/api/status");
     $("#device").textContent = status.device;
     state.recording = status.recording;
     startScreen(status.has_screen);
     await loadSpecList();
+    await loadChat();
   } catch (error) {
     toast(`Cannot reach TVPilot: ${error.message}`);
   }

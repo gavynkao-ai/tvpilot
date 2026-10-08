@@ -27,10 +27,11 @@ from pydantic import BaseModel, Field
 
 from tvpilot import __version__
 from tvpilot.agent import AgentSettings, AgentTurn, VisionAgent
+from tvpilot.chat import ChatBusyError, ChatSession, RunContext, describe_run
 from tvpilot.devices.base import DeviceError, TVDevice, resolve_app
 from tvpilot.devices.keys import literal_keys
 from tvpilot.generate import GenerationError, Style, generate_spec, spec_from_events
-from tvpilot.llm.base import ManagedModel
+from tvpilot.llm.base import LLMError, ManagedModel
 from tvpilot.llm.config import SETUP_HINT
 from tvpilot.record import Recorder
 from tvpilot.report import render_report
@@ -75,6 +76,8 @@ class WebState:
     reports: dict[int, str] = field(default_factory=dict)
     recorder: Recorder | None = None
     device_lock: threading.Lock = field(default_factory=threading.Lock)
+    chat: ChatSession = field(default_factory=ChatSession)
+    last_run: RunContext | None = None  # what the assistant knows about the latest run
 
 
 class PressRequest(BaseModel):
@@ -101,6 +104,11 @@ class RunRequest(BaseModel):
 class GoalRequest(BaseModel):
     text: str = Field(min_length=1, max_length=500)
     max_steps: int = Field(default=15, ge=1, le=100)
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    spec_text: str | None = Field(default=None, max_length=100_000)  # the editor's contents
 
 
 class RecordStopRequest(BaseModel):
@@ -137,6 +145,7 @@ def create_app(state: WebState) -> FastAPI:
     _add_spec_routes(app, state)
     _add_job_routes(app, state)
     _add_recording_routes(app, state)
+    _add_chat_routes(app, state)
     return app
 
 
@@ -350,6 +359,47 @@ def _add_recording_routes(app: FastAPI, state: WebState) -> None:
         return _start(state, "generate", "Write spec from recording", body_fn)
 
 
+def _add_chat_routes(app: FastAPI, state: WebState) -> None:
+    """The assistant: questions about the screen, the spec, and the last run."""
+
+    @app.get("/api/chat")
+    def chat_history() -> dict[str, Any]:
+        return {"messages": state.chat.messages}
+
+    @app.delete("/api/chat")
+    def chat_clear() -> dict[str, bool]:
+        state.chat.clear()
+        return {"ok": True}
+
+    @app.post("/api/chat")
+    def chat(body: ChatRequest) -> dict[str, Any]:
+        model = state.model_factory()
+        if model is None:
+            raise HTTPException(400, f"the assistant needs a model: {SETUP_HINT}")
+        model.on_retry = _retry_logger(state.jobs.publish)
+        try:
+            reply = state.chat.ask(
+                model,
+                body.message,
+                screenshot=_screenshot_for_model(state),
+                spec_text=body.spec_text,
+                last_run=state.last_run,
+                device=state.device_label,
+            )
+        except ChatBusyError as e:
+            raise HTTPException(409, str(e)) from e
+        except LLMError as e:
+            raise HTTPException(502, str(e)) from e
+        finally:
+            model.close()
+        action = reply.action
+        if action and action["type"] == "spec" and body.spec_text:
+            # Diff against the editor's spec in the same layout, so only real changes show.
+            before = _normalized_spec(body.spec_text)
+            action = {**action, "before": before} if before else action
+        return {"reply": reply.text, "action": action, "tokens": reply.usage.total}
+
+
 # --- helpers ----------------------------------------------------------------------------------
 
 
@@ -375,6 +425,15 @@ def _frame_jpeg(state: WebState, *, live: bool = False) -> bytes:
     except FrameError as e:
         raise HTTPException(503, str(e)) from e
     return encode_jpeg(frame, max_width=STREAM_WIDTH, quality=75)
+
+
+def _screenshot_for_model(state: WebState) -> bytes | None:
+    if state.screen is None:
+        return None
+    try:
+        return encode_jpeg(state.screen.capture(), max_width=1024, quality=75)
+    except FrameError:
+        return None
 
 
 def _require_idle(state: WebState, *, allow_recording: bool = False) -> None:
@@ -485,6 +544,7 @@ def _run_job(state: WebState, spec: TestSpec) -> JobBody:
         finally:
             if model is not None:
                 model.close()
+        state.last_run = describe_run(result)
         state.reports[job.id] = render_report(
             result, device=state.device_label, model=model.name if model else ""
         )
@@ -498,6 +558,14 @@ def _run_job(state: WebState, spec: TestSpec) -> JobBody:
         return {"status": outcome, "summary": summary, "report": f"/api/reports/{job.id}"}
 
     return body
+
+
+def _normalized_spec(text: str) -> str | None:
+    """``text`` re-written the way generated specs are written, or None if it is not a spec."""
+    try:
+        return dump_spec(parse_spec(yaml.safe_load(text)))
+    except (yaml.YAMLError, SpecError):
+        return None
 
 
 def _parse_text(text: str) -> TestSpec:

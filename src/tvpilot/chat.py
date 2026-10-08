@@ -1,0 +1,267 @@
+"""A conversation with the model about the TV, the spec being edited, and the last run.
+
+Each question is sent with the current screenshot, the spec in the editor, a summary of the last
+run (with the screenshot where it failed), and recent messages. The model answers in text and may
+propose one action (run a goal, press keys, or a new version of the spec). Proposals are only
+returned to the caller; nothing touches the TV or a file until the user confirms.
+"""
+
+import json
+import threading
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from tvpilot.agent.actions import AGENT_KEYS, MAX_KEYS_PER_TURN
+from tvpilot.devices.keys import normalize_key
+from tvpilot.generate.llm import SPEC_SCHEMA, STEP_FORMS, spec_from_model
+from tvpilot.llm.base import LLMError, Usage, VisionModel
+from tvpilot.llm.jsonutil import extract_json_object
+from tvpilot.spec.dump import dump_spec
+from tvpilot.spec.models import SpecError
+from tvpilot.spec.runner import RunResult, StepStatus
+
+MAX_MESSAGES = 20  # messages kept and sent back as context
+MAX_TURNS_IN_CONTEXT = 12  # agent turns from the last run included in the prompt
+STEPS_BEFORE_FAILURE = 2  # screenshots of the steps leading up to a failure that are included
+MAX_OUTPUT_TOKENS = 8192
+DEFAULT_GOAL_STEPS = 15
+MAX_GOAL_STEPS = 100
+
+ActionType = Literal["goal", "press", "spec"]
+
+SYSTEM = f"""\
+You are the assistant in TVPilot, a tool for testing TV user interfaces. You chat with a QA \
+engineer. Each message comes with a screenshot of the TV screen right now, and when available the \
+test spec open in their editor and the result of their last run.
+
+You may propose at most one action per reply. Nothing happens until the user confirms it.
+- "goal": a vision agent navigates the TV until the goal is visible. Use it for anything that \
+needs several keys or looking at the screen. Give "goal" and optionally "max_steps".
+- "press": up to {MAX_KEYS_PER_TURN} remote keys in "keys", for simple direct requests such as \
+"press Home". Allowed keys: {", ".join(AGENT_KEYS)}.
+- "spec": a complete test spec in "spec": a new one, or the edited version of the one in the \
+editor. Also give "summary": one sentence saying what it does or what changed.
+- "none": you are only answering.
+
+{STEP_FORMS}
+
+Choosing the action:
+- The user wants something done on the TV now ("open X", "start playing", "go to Settings", \
+in any language) -> "goal", or "press" if one or two obvious keys do it. Do not answer that \
+with a spec.
+- The user asks for a test or spec, or a change to the spec in the editor -> "spec".
+- A question -> "none".
+
+Writing specs:
+- Start from a known state: press Home first, unless the user says otherwise.
+- Use press steps where the path is clear from the screenshot; use a goal for parts you cannot \
+see yet, one goal per sub-task.
+- Add a wait of about 2 seconds after opening an app.
+- After each milestone add an assert_screen that names text visible on that screen, for example \
+"Settings > Display > Picture mode is open and Current shows Movie".
+
+Common reasons TV tests fail, to check first when explaining a failure:
+- A wait after opening an app or a page is too short: keys sent while it loads are ignored, so \
+later steps act on the wrong screen.
+- Focus did not start where the spec assumes (no Home first), so the same keys land elsewhere.
+- A checkpoint describes a screen that only appears briefly, or text that is not on screen.
+
+Rules:
+- Answer questions about the screen only from the screenshot.
+- To explain a failed run, name the step and the evidence (its message, what the agent saw and \
+thought, the screenshot), then propose a corrected spec if a spec change would fix it.
+- When editing a spec, change only what was asked and keep everything else as it is.
+- Never say an action was done; say what will happen when they confirm it.
+- Reply in the language the user writes in. Be brief: a few sentences.
+
+Reply with one JSON object: {{"reply": "...", "action": {{"type": "none"}}}}."""
+
+CHAT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "reply": {"type": "string"},
+        "action": {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string", "enum": ["none", "goal", "press", "spec"]},
+                "goal": {"type": "string"},
+                "max_steps": {"type": "integer"},
+                "keys": {"type": "array", "items": {"type": "string", "enum": list(AGENT_KEYS)}},
+                "summary": {"type": "string"},
+                "spec": SPEC_SCHEMA,
+            },
+            "required": ["type"],
+        },
+    },
+    "required": ["reply"],
+}
+
+
+@dataclass(frozen=True)
+class RunContext:
+    """What the assistant should know about the last run."""
+
+    text: str
+    # Labeled screenshots around the failure: the steps just before it, then the failing one.
+    screenshots: tuple[tuple[str, bytes], ...] = ()
+
+
+@dataclass(frozen=True)
+class ChatReply:
+    text: str
+    action: dict[str, Any] | None
+    usage: Usage
+
+
+class ChatBusyError(Exception):
+    """The assistant is still answering the previous message."""
+
+
+def describe_run(result: RunResult) -> RunContext:
+    """Summarize a run for the assistant: every step, the agent's turns, and the screens that
+    led up to a failure (they often show the cause, such as a key sent while still loading)."""
+    passed = sum(step.status is StepStatus.PASSED for step in result.steps)
+    lines = [f'Last run: "{result.spec_name}": {passed}/{len(result.steps)} steps passed.']
+    turns_left = MAX_TURNS_IN_CONTEXT
+    for step in result.steps:
+        line = f"  {step.index}. {step.label}: {step.status.value}"
+        if step.message:
+            line += f" ({step.message})"
+        lines.append(line)
+        for turn in step.turns[-turns_left:] if turns_left else ():
+            lines.append(
+                f"     turn {turn.index}: saw: {turn.observation} | thought: {turn.reasoning} "
+                f"| did: {turn.action}"
+            )
+        turns_left = max(0, turns_left - len(step.turns))
+    if result.stopped:
+        lines.append("The run was stopped by the user.")
+
+    screenshots: list[tuple[str, bytes]] = []
+    failed = next((s for s in result.steps if s.status is StepStatus.FAILED), None)
+    if failed is not None:
+        for step in result.steps[
+            max(0, failed.index - 1 - STEPS_BEFORE_FAILURE) : failed.index - 1
+        ]:
+            if step.screenshot:
+                screenshots.append((f"the screen right after step {step.index}", step.screenshot))
+        final = failed.turns[-1].screenshot if failed.turns else failed.screenshot
+        if final:
+            screenshots.append((f"the screen when step {failed.index} failed", final))
+    return RunContext("\n".join(lines), tuple(screenshots))
+
+
+class ChatSession:
+    """The conversation shown in the web UI (one per server)."""
+
+    def __init__(self) -> None:
+        self.messages: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+
+    def clear(self) -> None:
+        self.messages = []
+
+    def ask(
+        self,
+        model: VisionModel,
+        message: str,
+        *,
+        screenshot: bytes | None = None,
+        spec_text: str | None = None,
+        last_run: RunContext | None = None,
+        device: str = "",
+    ) -> ChatReply:
+        """Answer ``message``. Raises ChatBusyError, or LLMError if the model fails."""
+        if not self._lock.acquire(blocking=False):
+            raise ChatBusyError("the assistant is still answering")
+        try:
+            images: list[bytes] = []
+            context = [f"Device: {device or 'a TV'}."]
+            if screenshot:
+                images.append(screenshot)
+                context.append(f"Image {len(images)} is the TV screen right now.")
+            else:
+                context.append("No screenshot is available.")
+            if spec_text and spec_text.strip():
+                context.append(f"Spec open in the editor:\n```yaml\n{spec_text.strip()}\n```")
+            else:
+                context.append("The editor is empty.")
+            if last_run:
+                context.append(last_run.text)
+                for label, image in last_run.screenshots:
+                    images.append(image)
+                    context.append(f"Image {len(images)} is {label}.")
+            history = [
+                f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['text']}"
+                for m in self.messages[-MAX_MESSAGES:]
+            ]
+            if history:
+                context.append("Conversation so far:\n" + "\n".join(history))
+            prompt = "\n\n".join([*context, f"User: {message}"])
+            reply = _ask(model, prompt, images)
+            self.messages.append({"role": "user", "text": message})
+            self.messages.append({"role": "assistant", "text": reply.text, "action": reply.action})
+            del self.messages[: max(0, len(self.messages) - MAX_MESSAGES)]
+            return reply
+        finally:
+            self._lock.release()
+
+
+def _ask(model: VisionModel, prompt: str, images: Sequence[bytes]) -> ChatReply:
+    usage = Usage()
+    feedback = error = text = ""
+    for _ in range(2):
+        completion = model.complete(
+            SYSTEM, prompt + feedback, images, json_schema=CHAT_SCHEMA, max_tokens=MAX_OUTPUT_TOKENS
+        )
+        usage += completion.usage
+        try:
+            data = json.loads(extract_json_object(completion.text))
+            if not isinstance(data, dict) or not isinstance(data.get("reply"), str):
+                raise ValueError('the reply needs a "reply" string')
+            text = data["reply"].strip()
+            action = _validate_action(data.get("action"))
+        except (ValueError, SpecError) as e:
+            error = str(e)
+            feedback = (
+                f"\n\nYour previous answer was rejected: {error}\n"
+                "Reply again with the corrected JSON object only."
+            )
+            continue
+        return ChatReply(text, action, usage)
+    if text:  # a usable answer whose proposed action was invalid: keep the answer
+        return ChatReply(
+            f"{text}\n\n(The proposed action was invalid and was dropped.)", None, usage
+        )
+    raise LLMError(f"the model did not give a usable reply: {error}")
+
+
+def _validate_action(raw: Any) -> dict[str, Any] | None:
+    """Check a proposed action and put it in a canonical form. Raises ValueError or SpecError."""
+    if raw is None or (isinstance(raw, dict) and raw.get("type") in (None, "none")):
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("action must be an object")
+    kind = raw.get("type")
+    if kind == "goal":
+        goal = str(raw.get("goal") or "").strip()
+        if not goal:
+            raise ValueError("a goal action needs a goal")
+        max_steps = raw.get("max_steps") or DEFAULT_GOAL_STEPS
+        if not isinstance(max_steps, int) or not 1 <= max_steps <= MAX_GOAL_STEPS:
+            raise ValueError(f"max_steps must be between 1 and {MAX_GOAL_STEPS}")
+        return {"type": "goal", "goal": goal, "max_steps": max_steps}
+    if kind == "press":
+        keys = [normalize_key(str(key)) for key in raw.get("keys") or []]
+        if not 1 <= len(keys) <= MAX_KEYS_PER_TURN:
+            raise ValueError(f"a press action needs 1 to {MAX_KEYS_PER_TURN} keys")
+        not_allowed = [key for key in keys if key not in AGENT_KEYS]
+        if not_allowed:
+            raise ValueError(f"keys not allowed: {', '.join(not_allowed)}")
+        return {"type": "press", "keys": keys}
+    if kind == "spec":
+        spec = spec_from_model(raw.get("spec"))
+        summary = str(raw.get("summary") or "").strip() or spec.name
+        return {"type": "spec", "summary": summary, "name": spec.name, "yaml": dump_spec(spec)}
+    raise ValueError(f"unknown action type {kind!r}")

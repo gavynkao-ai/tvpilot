@@ -33,6 +33,8 @@ five turns. Each turn's screenshot, observation, and reasoning streams into the 
 - **Edit in words**: `tvpilot edit spec.yaml "check that Movie is selected at the end"`.
 - **Web UI**: live picture, a remote (on screen or your keyboard), and runs, goals, and
   recordings with live progress, in one page: `tvpilot serve`.
+- **Chat**: ask about the screen, have it operate the TV, explain why a run failed, or write and
+  edit specs. It proposes one action at a time, and nothing happens until you confirm.
 
 The first supported platform is Roku, through the public
 [External Control Protocol (ECP)](https://developer.roku.com/docs/developer-program/dev-tools/external-control-api.md).
@@ -116,8 +118,27 @@ Opens `http://localhost:8000` with:
 - **Goal**: give the agent a goal and watch every turn, with its screenshot and reasoning.
 - **Record**: record a session with the remote, then get the generated spec, saved next to your
   other specs and ready to open in the editor.
+- **Chat** with the assistant (below).
 - **Stop** any run or goal; it stops at the next step or agent turn.
 - An HTML **report** for every run.
+
+### Chat
+
+The assistant sees the TV screen, the spec in the editor, and the last run: every step's result,
+the agent's turns, and the screens leading up to a failure. It can:
+
+- **answer** questions about the screen,
+- **operate the TV**: it proposes a goal (or a few keys), and you click *Run goal*,
+- **explain a failure** and propose a fixed spec, shown as a diff you *Apply to editor*,
+- **write a new spec** from a description.
+
+Proposals are validated before you see them: specs must parse, and power or input-switching keys
+are never offered. It replies in the language you write in.
+
+![Asking the assistant why a run failed: it spots that Play was pressed while the app was still loading and proposes a longer wait, shown as a one-line diff](docs/images/chat.png)
+
+*"Why did the last run fail?" The assistant compares the screens before the failure, sees that
+Play was pressed while the app was still loading, and proposes a longer wait.*
 
 It listens on `127.0.0.1` only. With `--host 0.0.0.0` it prints a URL containing a random token,
 and every request without that token is rejected: whoever can open the page can drive the TV.

@@ -1,0 +1,164 @@
+from typing import Any
+
+import pytest
+
+from tvpilot.agent import AgentTurn
+from tvpilot.chat import ChatBusyError, ChatSession, RunContext, describe_run
+from tvpilot.llm import LLMError, ScriptedModel, Usage
+from tvpilot.spec import RunResult, StepResult, StepStatus
+
+JPEG = b"\xff\xd8shot"
+
+
+def reply(text: str = "ok", **action: Any) -> dict[str, Any]:
+    return {"reply": text, "action": action or {"type": "none"}}
+
+
+def test_answer_with_context() -> None:
+    session = ChatSession()
+    model = ScriptedModel([reply("The home screen.")])
+    run = RunContext("Last run: x", (("the screen when step 2 failed", b"fail"),))
+    answer = session.ask(
+        model,
+        "What is on screen?",
+        screenshot=JPEG,
+        spec_text="name: t\nsteps:\n  - press: Home\n",
+        last_run=run,
+        device="sim",
+    )
+    assert answer.text == "The home screen."
+    assert answer.action is None
+    assert answer.usage == Usage(100, 20)
+    call = model.calls[0]
+    assert call.images == (JPEG, b"fail")
+    assert "Image 1 is the TV screen right now." in call.prompt
+    assert "Image 2 is the screen when step 2 failed." in call.prompt
+    assert "- press: Home" in call.prompt
+    assert "Last run: x" in call.prompt
+    assert call.prompt.endswith("User: What is on screen?")
+    assert session.messages == [
+        {"role": "user", "text": "What is on screen?"},
+        {"role": "assistant", "text": "The home screen.", "action": None},
+    ]
+
+
+def test_history_is_sent_and_trimmed() -> None:
+    session = ChatSession()
+    model = ScriptedModel([reply(f"answer {n}") for n in range(12)])
+    for n in range(12):
+        session.ask(model, f"question {n}")
+    assert "User: question 10\nAssistant: answer 10" in model.calls[11].prompt
+    assert "No screenshot is available." in model.calls[0].prompt
+    assert "The editor is empty." in model.calls[0].prompt
+    assert len(session.messages) == 20
+    session.clear()
+    assert session.messages == []
+
+
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [
+        (
+            {"type": "goal", "goal": " Open Settings "},
+            {"type": "goal", "goal": "Open Settings", "max_steps": 15},
+        ),
+        (
+            {"type": "goal", "goal": "x", "max_steps": 4},
+            {"type": "goal", "goal": "x", "max_steps": 4},
+        ),
+        ({"type": "press", "keys": ["home", "ok"]}, {"type": "press", "keys": ["Home", "Select"]}),
+    ],
+)
+def test_actions_are_normalized(action: dict[str, Any], expected: dict[str, Any]) -> None:
+    answer = ChatSession().ask(ScriptedModel([reply(**action)]), "do it")
+    assert answer.action == expected
+
+
+def test_spec_action_is_validated_and_dumped() -> None:
+    spec = {"name": "Movie", "steps": [{"press": "Home", "wait": None}, {"assert_screen": "Home"}]}
+    answer = ChatSession().ask(ScriptedModel([reply(type="spec", spec=spec)]), "write it")
+    assert answer.action is not None
+    assert answer.action["type"] == "spec"
+    assert answer.action["summary"] == "Movie"
+    assert answer.action["yaml"].startswith("name: Movie\nsteps:\n- press: Home\n")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"type": "goal"},
+        {"type": "goal", "goal": "x", "max_steps": 500},
+        {"type": "press", "keys": []},
+        {"type": "press", "keys": ["PowerOff"]},
+        {"type": "press", "keys": ["Teleport"]},
+        {"type": "spec", "spec": {"name": "x", "steps": []}},
+        {"type": "launch"},
+        "not an object",
+    ],
+)
+def test_invalid_action_is_retried_then_dropped(bad: Any) -> None:
+    model = ScriptedModel([{"reply": "Sure.", "action": bad}] * 2)
+    answer = ChatSession().ask(model, "do it")
+    assert answer.action is None
+    assert "(The proposed action was invalid and was dropped.)" in answer.text
+    assert "Your previous answer was rejected" in model.calls[1].prompt
+
+
+def test_invalid_action_then_valid() -> None:
+    model = ScriptedModel(
+        [reply(type="press", keys=["PowerOff"]), reply(type="press", keys=["Home"])]
+    )
+    answer = ChatSession().ask(model, "turn it off")
+    assert answer.action == {"type": "press", "keys": ["Home"]}
+    assert answer.usage.total == 240
+
+
+def test_unusable_replies_raise() -> None:
+    session = ChatSession()
+    with pytest.raises(LLMError, match="did not give a usable reply"):
+        session.ask(ScriptedModel(["no json", {"answer": "wrong key"}]), "hi")
+    assert session.messages == []
+
+
+def test_one_question_at_a_time() -> None:
+    session = ChatSession()
+    session._lock.acquire()
+    with pytest.raises(ChatBusyError):
+        session.ask(ScriptedModel([reply()]), "hi")
+
+
+def test_describe_run_with_failure() -> None:
+    turn = AgentTurn(1, b"turn", "Home screen", "go right", "press Right", 1.0, Usage())
+    result = RunResult(
+        "Spec",
+        [
+            StepResult(1, "press Home", StepStatus.PASSED, screenshot=b"one"),
+            StepResult(2, "press Select", StepStatus.PASSED, screenshot=b"two"),
+            StepResult(3, "wait 0.3s", StepStatus.PASSED, screenshot=b"three"),
+            StepResult(
+                4,
+                "goal: play",
+                StepStatus.FAILED,
+                message="gave up",
+                turns=(turn,),
+                screenshot=b"four",
+            ),
+            StepResult(5, "press Back", StepStatus.SKIPPED),
+        ],
+    )
+    context = describe_run(result)
+    assert 'Last run: "Spec": 3/5 steps passed.' in context.text
+    assert "  4. goal: play: failed (gave up)" in context.text
+    assert "turn 1: saw: Home screen | thought: go right | did: press Right" in context.text
+    assert context.screenshots == (
+        ("the screen right after step 2", b"two"),
+        ("the screen right after step 3", b"three"),
+        ("the screen when step 4 failed", b"turn"),
+    )
+
+
+def test_describe_passing_and_stopped_runs() -> None:
+    result = RunResult("Ok", [StepResult(1, "press Home", StepStatus.PASSED, screenshot=b"x")])
+    assert describe_run(result).screenshots == ()
+    result.stopped = True
+    assert "stopped by the user" in describe_run(result).text

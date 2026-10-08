@@ -29,7 +29,10 @@ class Harness:
         state.model_factory = self._model
 
     def _model(self) -> ScriptedModel | None:
-        return ScriptedModel(self.replies) if self.replies is not None else None
+        if self.replies is None:
+            return None
+        self.last_model = ScriptedModel(self.replies)
+        return self.last_model
 
     def events(self, since: int = 0) -> list[dict[str, Any]]:
         response = self.client.get(f"/api/events?since={since}&follow=false")
@@ -331,3 +334,50 @@ def test_token_required_when_exposed(web: Harness) -> None:
     assert first.status_code == 200
     assert "httponly" in first.headers["set-cookie"].lower()
     assert client.get("/api/status").status_code == 200  # cookie from now on
+
+
+# --- chat -----------------------------------------------------------------------------------
+
+
+def test_chat_round_trip(web: Harness) -> None:
+    web.replies = [{"reply": "Home screen.", "action": {"type": "press", "keys": ["Home"]}}]
+    answer = web.client.post("/api/chat", json={"message": "Where am I?"}).json()
+    assert answer == {
+        "reply": "Home screen.",
+        "action": {"type": "press", "keys": ["Home"]},
+        "tokens": 120,
+    }
+    history = web.client.get("/api/chat").json()["messages"]
+    assert [m["role"] for m in history] == ["user", "assistant"]
+    assert web.client.delete("/api/chat").json() == {"ok": True}
+    assert web.client.get("/api/chat").json() == {"messages": []}
+
+
+def test_chat_spec_diff_uses_normalized_editor_text(web: Harness) -> None:
+    spec = {"name": "Open TubeView", "steps": [{"press": "Right"}, {"press": "Select"}]}
+    web.replies = [{"reply": "Here.", "action": {"type": "spec", "spec": spec}}]
+    answer = web.client.post("/api/chat", json={"message": "trim it", "spec_text": SPEC}).json()
+    assert answer["action"]["before"].startswith("name: Open TubeView\nsteps:\n- press: Right")
+    web.replies = [{"reply": "Here.", "action": {"type": "spec", "spec": spec}}]
+    raw = web.client.post("/api/chat", json={"message": "x", "spec_text": "not: [a spec"}).json()
+    assert "before" not in raw["action"]
+
+
+def test_chat_knows_the_last_run(web: Harness) -> None:
+    web.client.post("/api/run", json={"text": "name: Bad\nsteps:\n  - assert_app: MusicBox\n"})
+    web.finished()
+    assert web.state.last_run is not None
+    web.replies = [{"reply": "It failed."}]
+    web.client.post("/api/chat", json={"message": "Why?"})
+    call = web.last_model.calls[0]
+    assert 'Last run: "Bad": 0/1 steps passed.' in call.prompt
+    assert "is the screen when step 1 failed." in call.prompt
+    assert len(call.images) == 2  # the screen now, and where it failed
+
+
+def test_chat_errors(web: Harness) -> None:
+    web.replies = None  # type: ignore[assignment]
+    assert web.client.post("/api/chat", json={"message": "hi"}).status_code == 400
+    web.replies = ["garbage", "garbage"]
+    assert web.client.post("/api/chat", json={"message": "hi"}).status_code == 502
+    assert web.client.post("/api/chat", json={"message": ""}).status_code == 422

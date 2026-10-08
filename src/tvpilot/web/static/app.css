@@ -283,6 +283,33 @@ label { font-weight: 600; }
 .tabpanel { padding: 16px; border-bottom: 1px solid var(--border); }
 .tabpanel p { margin-top: 0; }
 
+/* --- chat ----------------------------------------------------------------------------- */
+.chat { display: flex; flex-direction: column; gap: 10px; }
+.chat-log { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; max-height: 46vh; overflow-y: auto; }
+.chat-hint { color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.chip {
+  padding: 3px 10px; border: 1px solid var(--border); border-radius: 999px;
+  background: var(--surface-2); color: var(--text); font-size: 12.5px; cursor: pointer;
+}
+.chip:hover { border-color: var(--accent); }
+.msg { max-width: 92%; padding: 8px 12px; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg.user { align-self: flex-end; background: var(--accent); color: var(--on-accent); border-bottom-right-radius: 4px; }
+.msg.assistant { align-self: flex-start; background: var(--surface-2); border-bottom-left-radius: 4px; }
+.msg.error { align-self: flex-start; color: var(--fail); background: color-mix(in srgb, var(--fail) 10%, transparent); }
+.msg.typing::after { content: "…"; animation: pulse 1s ease-in-out infinite; }
+.action-card {
+  margin-top: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface); white-space: normal; display: grid; gap: 8px;
+}
+.action-card .what { font-weight: 600; }
+.action-card .buttons { display: flex; gap: 8px; justify-content: flex-end; }
+.action-card .done { color: var(--muted); font-size: 12.5px; }
+pre.diff { margin: 0; max-height: 220px; overflow: auto; padding: 8px; border-radius: 8px; background: var(--surface-2); font-size: 12px; }
+pre.diff .add { color: var(--pass); }
+pre.diff .del { color: var(--fail); }
+.chat-form { display: grid; gap: 8px; }
+.chat-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
 /* --- activity feed ---------------------------------------------------------------------- */
 .activity { display: flex; flex-direction: column; min-height: 260px; flex: 1; }
 .activity-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px 4px; }

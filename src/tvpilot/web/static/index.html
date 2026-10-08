@@ -97,12 +97,32 @@
 
       <section class="panel" aria-label="Tests">
         <div class="tabs" role="tablist">
-          <button role="tab" id="tab-run" aria-controls="panel-run" aria-selected="true">Run</button>
+          <button role="tab" id="tab-chat" aria-controls="panel-chat" aria-selected="true">Chat</button>
+          <button role="tab" id="tab-run" aria-controls="panel-run" aria-selected="false">Run</button>
           <button role="tab" id="tab-goal" aria-controls="panel-goal" aria-selected="false">Goal</button>
           <button role="tab" id="tab-record" aria-controls="panel-record" aria-selected="false">Record</button>
         </div>
 
-        <div class="tabpanel" id="panel-run" role="tabpanel" aria-labelledby="tab-run">
+        <div class="tabpanel chat" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat">
+          <ol id="chat-log" class="chat-log" aria-live="polite">
+            <li class="chat-hint">
+              Ask about the screen, the spec in the Run tab, or the last run. For example:
+              <button class="chip" type="button">What is on the screen?</button>
+              <button class="chip" type="button">Why did the last run fail?</button>
+              <button class="chip" type="button">Write a test that sets the picture mode to Movie</button>
+            </li>
+          </ol>
+          <form id="chat-form" class="chat-form">
+            <label for="chat-input" class="sr-only">Message</label>
+            <textarea id="chat-input" rows="2" placeholder="Message the assistant (Enter to send, Shift+Enter for a new line)"></textarea>
+            <div class="chat-actions">
+              <button id="chat-clear" class="btn small" type="button">Clear</button>
+              <button id="chat-send" class="btn primary" type="submit">Send</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="tabpanel" id="panel-run" role="tabpanel" aria-labelledby="tab-run" hidden>
           <div class="field-row">
             <label for="spec-select" class="sr-only">Spec file</label>
             <select id="spec-select"></select>

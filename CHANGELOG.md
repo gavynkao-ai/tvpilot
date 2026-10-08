@@ -14,6 +14,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Chat in the web UI: questions about the screen, TV control via proposed goals or keys, failure
+  analysis with the screens leading up to the failure, and new or edited specs shown as diffs.
+  Every action waits for the user's confirmation.
 - Web UI (`tvpilot serve`): live MJPEG view, on-screen and keyboard remote, spec editor and runs,
   agent goals, and recording, with live progress over Server-Sent Events, Stop, and HTML reports.
   Localhost only by default; other hosts require a generated token.

@@ -242,15 +242,22 @@ def _ask_for_spec(
 
 
 def _parse(text: str) -> TestSpec:
-    data = json.loads(extract_json_object(text))
+    return spec_from_model(json.loads(extract_json_object(text)))
+
+
+def spec_from_model(data: Any) -> TestSpec:
+    """Validate a spec a model produced as JSON. Raises SpecError."""
     if isinstance(data, dict) and isinstance(data.get("steps"), list):
         # Schema-constrained models sometimes fill unused optional fields with null.
-        data["steps"] = [
-            {key: value for key, value in step.items() if value is not None}
-            if isinstance(step, dict)
-            else step
-            for step in data["steps"]
-        ]
+        data = {
+            **data,
+            "steps": [
+                {key: value for key, value in step.items() if value is not None}
+                if isinstance(step, dict)
+                else step
+                for step in data["steps"]
+            ],
+        }
     return parse_spec(data, source="model output")
 
 
