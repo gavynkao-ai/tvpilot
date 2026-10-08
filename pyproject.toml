@@ -1,6 +1,6 @@
 [project]
 name = "tvpilot"
-version = "0.0.1"
+version = "0.1.0"
 description = "An LLM vision agent that turns screen recordings into replayable, self-healing Smart TV UI tests."
 readme = "README.md"
 license = "MIT"

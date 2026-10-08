@@ -11,10 +11,51 @@ TV apps are hard to automate: there is no DOM and no selectors, only a remote co
 picture on the screen. TVPilot drives the TV the way a person does: it looks at the screen, presses
 remote keys, and checks the result.
 
-![The TVPilot web UI: the agent has navigated to Settings > Audio > Volume mode > Night, with each turn's screenshot and reasoning in the activity feed](docs/images/web-ui.png)
+![Demo: given the goal "Open Settings > Display > Resolution and select 4K", the agent navigates the TV turn by turn while each step streams into the activity feed](docs/images/demo.gif)
 
-*The web UI after a live Gemini run: the agent reached Settings > Audio > Volume mode > Night in
-five turns. Each turn's screenshot, observation, and reasoning streams into the activity feed.*
+*A live run with Gemini on the built-in simulator: the agent is given a goal and finds its own way
+there. The long pause on one turn is the free-tier API rate limit.*
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph Inputs
+        R["Recording<br/>(keys + screen changes)"]
+        V["Video of the screen"]
+        Y["YAML spec"]
+        C["Chat"]
+    end
+    subgraph TVPilot
+        G["Spec generator<br/>(LLM, keys verified)"]
+        RN["Runner<br/>press · wait · launch · assert"]
+        A["Vision agent<br/>look → decide → press"]
+    end
+    subgraph TV
+        D["Roku (ECP) or simulator"]
+        S["Screen<br/>(capture card / simulator)"]
+    end
+    R --> G
+    V --> G
+    G --> Y
+    C --> Y
+    C --> A
+    Y --> RN
+    RN -- goal / assert_screen --> A
+    RN -- keys --> D
+    A -- keys --> D
+    S -- frames --> A
+    S -- frames --> RN
+    RN --> Rep["HTML report<br/>with every screenshot"]
+```
+
+- **Deterministic where possible, AI where needed.** Known paths are plain key presses; the
+  vision agent handles the parts that need looking at the screen, and `assert_screen` checks the
+  result.
+- **The model never acts unchecked.** Agent actions are a fixed JSON schema validated before any
+  key is sent; generated specs must parse and, when recorded keys exist, reproduce them exactly.
+- **Everything is testable without hardware.** The simulator speaks the same ECP protocol as a
+  Roku and renders its own screen, so the whole pipeline runs in CI with a scripted model.
 
 ## Features
 
@@ -140,6 +181,8 @@ are never offered. It replies in the language you write in.
 *"Why did the last run fail?" The assistant compares the screens before the failure, sees that
 Play was pressed while the app was still loading, and proposes a longer wait.*
 
+![The TVPilot web UI after a goal run: live screen, remote, and each agent turn with its screenshot and reasoning](docs/images/web-ui.png)
+
 It listens on `127.0.0.1` only. With `--host 0.0.0.0` it prints a URL containing a random token,
 and every request without that token is rejected: whoever can open the page can drive the TV.
 
@@ -236,6 +279,10 @@ error: my_test.yaml: invalid spec
 | `tvpilot serve -d DEVICE` | Open the web UI |
 | `tvpilot sim [--port 8060]` | Run the simulated TV as a standalone server |
 
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md). Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Development
 
 Requires [uv](https://docs.astral.sh/uv/).
@@ -246,6 +293,9 @@ uv run pytest
 uv run ruff check . && uv run mypy
 uv run tvpilot --version
 ```
+
+The test suite needs no TV and no API key: the simulator stands in for the TV and a scripted
+model stands in for the LLM.
 
 ## License
 
