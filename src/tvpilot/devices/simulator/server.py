@@ -2,9 +2,10 @@
 
 Implements the subset of ECP that TVPilot uses, so :class:`~tvpilot.devices.roku.RokuDevice`
 talks to the simulator exactly as it talks to real hardware. ``GET /sim/state`` additionally
-returns the simulator state as JSON for debugging.
+returns the simulator state as JSON and ``GET /sim/screenshot.png`` the current picture.
 """
 
+import io
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,6 +15,7 @@ from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree as ET
 
 from tvpilot.devices.base import App
+from tvpilot.devices.simulator.render import render
 from tvpilot.devices.simulator.tv import SimulatedTV
 
 XML_TYPE = "text/xml; charset=utf-8"
@@ -83,6 +85,10 @@ class _ECPHandler(BaseHTTPRequestHandler):
             for tag, value in fields.items():
                 ET.SubElement(root, tag).text = value
             self._send_xml(root)
+        elif path == "/sim/screenshot.png":
+            buffer = io.BytesIO()
+            render(tv.view()).save(buffer, format="PNG")
+            self._send(200, buffer.getvalue(), "image/png")
         elif path == "/sim/state":
             self._send(200, json.dumps(tv.snapshot()).encode(), "application/json")
         else:

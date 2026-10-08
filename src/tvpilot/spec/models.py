@@ -11,6 +11,8 @@ optional settings for that action::
       - launch: TubeView
       - wait: 1.5
       - assert_app: TubeView
+      - goal: Open Settings > Display > Picture mode   # vision agent
+      - assert_screen: Picture mode options are listed  # vision check
 """
 
 from pathlib import Path
@@ -105,7 +107,37 @@ class AssertAppStep(_Step):
         return f"assert app is {self.assert_app}"
 
 
-STEP_TYPES: tuple[type[_Step], ...] = (PressStep, WaitStep, LaunchStep, TypeStep, AssertAppStep)
+class GoalStep(_Step):
+    """Let the vision agent navigate until the goal is visible on screen."""
+
+    action: ClassVar[str] = "goal"
+    goal: str = Field(min_length=1)
+    max_steps: int = Field(default=15, ge=1, le=100, description="Max agent turns.")
+
+    def describe(self) -> str:
+        return f"goal: {self.goal}"
+
+
+class AssertScreenStep(_Step):
+    """Ask the vision model whether a statement about the current screen is true."""
+
+    action: ClassVar[str] = "assert_screen"
+    assert_screen: str = Field(min_length=1)
+
+    def describe(self) -> str:
+        return f"assert screen: {self.assert_screen}"
+
+
+STEP_TYPES: tuple[type[_Step], ...] = (
+    PressStep,
+    WaitStep,
+    LaunchStep,
+    TypeStep,
+    AssertAppStep,
+    GoalStep,
+    AssertScreenStep,
+)
+VISION_STEP_TYPES = (GoalStep, AssertScreenStep)
 ACTIONS = tuple(step.action for step in STEP_TYPES)
 
 
@@ -124,7 +156,9 @@ Step = Annotated[
     | Annotated[WaitStep, Tag("wait")]
     | Annotated[LaunchStep, Tag("launch")]
     | Annotated[TypeStep, Tag("type")]
-    | Annotated[AssertAppStep, Tag("assert_app")],
+    | Annotated[AssertAppStep, Tag("assert_app")]
+    | Annotated[GoalStep, Tag("goal")]
+    | Annotated[AssertScreenStep, Tag("assert_screen")],
     Discriminator(
         _step_action,
         custom_error_type="invalid_step",
@@ -144,6 +178,11 @@ class TestSpec(BaseModel):
     name: str = Field(min_length=1)
     description: str = ""
     steps: list[Step] = Field(min_length=1)
+
+    @property
+    def needs_vision(self) -> bool:
+        """Whether any step needs a vision model and a screen source."""
+        return any(isinstance(step, VISION_STEP_TYPES) for step in self.steps)
 
 
 def load_spec(path: Path) -> TestSpec:

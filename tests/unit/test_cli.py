@@ -1,12 +1,17 @@
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
+from PIL import Image
 from typer.testing import CliRunner
 
 from tvpilot import __version__, cli
+from tvpilot.agent import AgentSettings, VisionAgent
 from tvpilot.cli import app
 from tvpilot.devices.discovery import DiscoveredDevice
 from tvpilot.devices.simulator import SimulatorServer
+from tvpilot.llm import ScriptedModel
 
 runner = CliRunner()
 
@@ -115,3 +120,99 @@ def test_discover_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     result = runner.invoke(app, ["discover"])
     assert result.exit_code == cli.EXIT_FAILED
     assert "no Roku devices found" in result.output
+
+
+# --- vision commands -----------------------------------------------------------------------
+
+AI_SPEC = "name: AI\nsteps:\n  - goal: Open Settings\n    max_steps: 3\n"
+
+
+class ClosableScriptedModel(ScriptedModel):
+    on_retry: object = None
+
+    def close(self) -> None:
+        pass
+
+
+def use_model(monkeypatch: pytest.MonkeyPatch, replies: list[Any]) -> None:
+    """Swap the real LLM for canned replies, and make the agent skip its settle waits."""
+    monkeypatch.setattr(cli, "load_model", lambda model=None: ClosableScriptedModel(replies))
+    fast = AgentSettings(settle_timeout=0, settle_interval=0, key_delay=0)
+    monkeypatch.setattr(cli, "VisionAgent", partial(VisionAgent, settings=fast))
+
+
+def test_ai_spec_without_api_key(tmp_path: Path) -> None:
+    spec = tmp_path / "ai.yaml"
+    spec.write_text(AI_SPEC)
+    result = runner.invoke(app, ["run", str(spec), "-d", "sim"])
+    assert result.exit_code == cli.EXIT_USAGE
+    assert "set GEMINI_API_KEY" in result.output
+
+
+def test_ai_spec_on_real_device_needs_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use_model(monkeypatch, [])
+    spec = tmp_path / "ai.yaml"
+    spec.write_text(AI_SPEC)
+    with SimulatorServer() as server:
+        result = runner.invoke(app, ["run", str(spec), "-d", f"{server.host}:{server.port}"])
+    assert result.exit_code == cli.EXIT_USAGE
+    assert "AI steps need to see the screen" in result.output
+
+
+def test_goal_command_with_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    use_model(
+        monkeypatch,
+        [
+            {
+                "observation": "Home",
+                "reasoning": "r",
+                "action": "press",
+                "keys": ["Down", "Right", "Select"],
+            },
+            {"observation": "Settings menu", "reasoning": "visible", "action": "done"},
+        ],
+    )
+    report = tmp_path / "report.html"
+    result = runner.invoke(app, ["goal", "Open Settings", "-d", "sim", "--report", str(report)])
+    assert result.exit_code == 0, result.output
+    assert "turn 1: press Down, Right, Select" in result.output
+    assert "PASS   1. goal: Open Settings" in result.output
+    assert "240 tokens" in result.output
+    assert "Goal: Open Settings" in report.read_text(encoding="utf-8")
+
+
+def test_goal_against_external_simulator_screen_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    use_model(monkeypatch, [{"observation": "Home", "reasoning": "ok", "action": "done"}])
+    with SimulatorServer() as server:
+        address = f"{server.host}:{server.port}"
+        url = f"http://{address}/sim/screenshot.png"
+        result = runner.invoke(app, ["goal", "Look", "-d", address, "--screen", url])
+    assert result.exit_code == 0, result.output
+
+
+def test_bad_screen_option(monkeypatch: pytest.MonkeyPatch) -> None:
+    use_model(monkeypatch, [])
+    result = runner.invoke(app, ["goal", "x", "-d", "sim", "--screen", "webcam"])
+    assert result.exit_code == cli.EXIT_FAILED
+    assert "--screen must be a capture card index or an http(s) URL" in result.output
+
+
+def test_retry_notice_is_printed(capsys: pytest.CaptureFixture[str]) -> None:
+    cli._print_retry(33, "HTTP 429: Quota exceeded")
+    assert "waiting 33s to retry (HTTP 429: Quota exceeded)" in capsys.readouterr().out
+
+
+def test_screenshot_command(tmp_path: Path) -> None:
+    out = tmp_path / "shot.png"
+    result = runner.invoke(app, ["screenshot", "-d", "sim", "-o", str(out)])
+    assert result.exit_code == 0, result.output
+    assert Image.open(out).size == (1280, 720)
+
+
+def test_screenshot_needs_a_screen() -> None:
+    with SimulatorServer() as server:
+        result = runner.invoke(app, ["screenshot", "-d", f"{server.host}:{server.port}"])
+    assert result.exit_code == cli.EXIT_USAGE
+    assert "no screen source" in result.output

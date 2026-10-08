@@ -33,6 +33,21 @@ class MenuNode:
     children: tuple["MenuNode", ...] = ()
 
 
+@dataclass(frozen=True)
+class View:
+    screen: Screen
+    power_on: bool
+    tiles: tuple[str, ...]
+    focus: int
+    menu_trail: tuple[str, ...]
+    menu_items: tuple[tuple[str, bool], ...]  # (label, has submenu)
+    menu_current: str | None
+    app_name: str | None
+    playing: bool
+    typed_text: str
+    muted: bool
+
+
 def _menu(label: str, *children: str | MenuNode) -> MenuNode:
     return MenuNode(label, tuple(MenuNode(c) if isinstance(c, str) else c for c in children))
 
@@ -156,6 +171,24 @@ class SimulatedTV:
             assert self.active_app is not None
             state = "playing" if self.playing else "paused"
             return f"App {self.active_app.name} is open ({state})."
+
+    def view(self) -> "View":
+        """A consistent, immutable copy of everything needed to draw the screen."""
+        with self._lock:
+            menu = self.current_menu
+            return View(
+                screen=self.screen,
+                power_on=self.power_on,
+                tiles=tuple(self.tiles),
+                focus=self.focus,
+                menu_trail=tuple(self._menu_trail()),
+                menu_items=tuple((child.label, bool(child.children)) for child in menu.children),
+                menu_current=self.selections.get(menu.label),
+                app_name=self.active_app.name if self.active_app else None,
+                playing=self.playing,
+                typed_text=self.typed_text,
+                muted=self.muted,
+            )
 
     def snapshot(self) -> dict[str, object]:
         with self._lock:

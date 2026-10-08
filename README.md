@@ -11,16 +11,18 @@ TV apps are hard to automate: there is no DOM and no selectors, only a remote co
 picture on the screen. TVPilot drives the TV the way a person does: it looks at the screen, presses
 remote keys, and checks the result.
 
-## Planned features
+## Features
 
-- **Record → test**: record a session on the TV, and an LLM turns it into a readable YAML test spec.
-- **Vision agent**: describe a goal ("open Settings > Display") and the agent navigates to it,
-  adapting when the UI changes.
+- **Vision agent**: describe a goal ("open Settings > Display > Picture mode") and the agent
+  navigates there by looking at the screen, adapting when the UI is not what it expected.
 - **Mixed specs**: deterministic steps (`press`, `wait`, `launch`) and AI steps (`goal`,
-  `assert_screen`) in one file.
-- **Trace reports**: every step's screenshot, reasoning, and action in a single HTML file.
-- **Built-in TV simulator**: try it without hardware; run end-to-end tests in CI.
-- **Bring your own LLM**: any OpenAI-compatible endpoint (OpenAI, Gemini, Ollama, ...) or Anthropic.
+  `assert_screen`) in one YAML file.
+- **Trace reports**: every step's screenshot, and every agent turn's screenshot, observation,
+  reasoning, and action, in a single HTML file.
+- **Built-in TV simulator**: try everything without hardware; run end-to-end tests in CI.
+- **Bring your own LLM**: Gemini by default, or any OpenAI-compatible endpoint (OpenAI, Ollama,
+  OpenRouter, ...).
+- *Planned*: record a session on the TV and have the LLM turn it into a test spec.
 
 The first supported platform is Roku, through the public
 [External Control Protocol (ECP)](https://developer.roku.com/docs/developer-program/dev-tools/external-control-api.md).
@@ -53,6 +55,43 @@ uv run tvpilot run my_test.yaml --device 192.168.1.20
 
 Set `TVPILOT_DEVICE` to skip `--device`.
 
+## Vision agent
+
+Put a [Gemini API key](https://aistudio.google.com/apikey) in `.env` (see `.env.example`):
+
+```bash
+echo "GEMINI_API_KEY=..." > .env
+uv run tvpilot goal "Start playing music in the MusicBox app" --device sim
+```
+
+```
+Goal: Start playing music in the MusicBox app
+          · turn 1: press Right, Right, Select (3.1s)  Home screen with five app tiles...
+          · turn 2: press Play (2.4s)  Inside the MusicBox app; it shows 'Paused'...
+          · turn 3: done (2.2s)  The screen shows 'MusicBox' with a play icon and 'Playing'.
+PASS   1. goal: Start playing music in the MusicBox app
+```
+
+Each turn, the agent waits for the screen to settle, sends a screenshot to the model, and gets
+back a structured action (`press` up to 5 keys, `wait`, `done`, or `fail`), validated before
+anything is pressed. It stops when the model reports the goal is visible, when the screen stops
+responding, or when a turn or token budget runs out. Power and input-switching keys are not
+available to the agent.
+
+AI steps need to see the screen. With `--device sim` that is automatic; with a real TV pass
+`--screen 0` for an HDMI capture card (`pip install 'tvpilot[capture]'`) or `--screen URL` for
+any HTTP endpoint that returns a screenshot.
+
+Add `--report report.html` to `run` or `goal` for a self-contained HTML report with the agent's
+full trace.
+
+Other providers: set `TVPILOT_LLM_API_KEY`, `TVPILOT_LLM_BASE_URL`, and `TVPILOT_LLM_MODEL`.
+`--model` overrides the model for one run.
+
+> Free-tier Gemini keys have low per-minute and per-day request limits. TVPilot waits and retries
+> when the provider asks it to; if the provider asks for a long wait (a daily quota), the step fails
+> with that message instead.
+
 ## Test specs
 
 A spec is a YAML file with a name and a list of steps. Each step has one action:
@@ -68,6 +107,9 @@ steps:
     name: Scroll the list     # optional: label shown in output
   - type: hello world         # on-screen keyboard text
   - press: Back
+  - goal: Open Settings > Display > Picture mode and select Movie   # vision agent
+    max_steps: 12             # optional: agent turn limit (default 15)
+  - assert_screen: The picture mode is set to Movie                 # vision check
 ```
 
 Invalid specs fail fast with step-numbered errors:
@@ -83,6 +125,8 @@ error: my_test.yaml: invalid spec
 | Command | Description |
 |---|---|
 | `tvpilot run SPEC -d DEVICE` | Run a test spec; exit code 1 if a step fails, 2 if the spec is invalid |
+| `tvpilot goal TEXT -d DEVICE` | Let the vision agent reach a goal |
+| `tvpilot screenshot -d DEVICE` | Save the current screen |
 | `tvpilot press KEY... -d DEVICE` | Press remote keys |
 | `tvpilot apps -d DEVICE` | List installed apps |
 | `tvpilot info -d DEVICE` | Show device information |

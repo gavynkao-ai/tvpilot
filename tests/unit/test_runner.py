@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 
 import pytest
+from PIL import Image
 
 from tvpilot.devices import App, DeviceError, DeviceInfo
 from tvpilot.spec import Runner, StepResult, StepStatus, parse_spec
@@ -134,3 +135,85 @@ def test_run_result_summary() -> None:
     assert result.passed
     assert result.duration == 3.5
     assert result.spec_name == "waits"
+
+
+# --- vision steps --------------------------------------------------------------------------
+
+
+class StaticScreen:
+    def __init__(self) -> None:
+        self.image = Image.new("RGB", (1280, 720), (40, 40, 60))
+
+    def capture(self) -> Image.Image:
+        return self.image
+
+
+def agent_runner(replies: list[object]) -> tuple[Runner, FakeDevice]:
+    from tvpilot.agent import AgentSettings, VisionAgent  # noqa: PLC0415
+    from tvpilot.llm import ScriptedModel  # noqa: PLC0415
+
+    device = FakeDevice()
+    settings = AgentSettings(settle_timeout=0, settle_interval=0, key_delay=0)
+    model = ScriptedModel(replies)  # type: ignore[arg-type]
+    agent = VisionAgent(device, StaticScreen(), model, settings=settings, sleep=lambda _: None)
+    return Runner(device, agent=agent, sleep=lambda _: None), device
+
+
+def test_vision_steps_without_agent_fail() -> None:
+    steps, _ = run([{"goal": "open settings"}, {"press": "Home"}], FakeDevice())
+    assert steps[0].status is StepStatus.FAILED
+    assert steps[0].message == "this step needs a vision model and a screen source"
+    assert steps[1].status is StepStatus.SKIPPED
+
+
+def test_goal_step_records_trace_and_usage() -> None:
+    runner, device = agent_runner(
+        [
+            {"observation": "home", "reasoning": "r", "action": "press", "keys": ["Down"]},
+            {"observation": "done", "reasoning": "visible", "action": "done"},
+        ]
+    )
+    result = runner.run(parse_spec({"name": "g", "steps": [{"goal": "open it", "max_steps": 3}]}))
+    step = result.steps[0]
+    assert step.status is StepStatus.PASSED
+    assert step.label == "goal: open it"
+    assert [turn.action for turn in step.turns] == ["press Down", "done"]
+    assert step.usage.total == 240
+    assert result.usage.total == 240
+    assert step.screenshot is not None
+    assert device.calls == ["press Down"]
+
+
+def test_failed_goal_keeps_trace() -> None:
+    runner, _ = agent_runner([{"observation": "x", "reasoning": "impossible", "action": "fail"}])
+    result = runner.run(parse_spec({"name": "g", "steps": [{"goal": "fly"}]}))
+    assert result.steps[0].status is StepStatus.FAILED
+    assert result.steps[0].message == "agent gave up: impossible"
+    assert len(result.steps[0].turns) == 1
+
+
+@pytest.mark.parametrize(
+    ("passed", "status"), [(True, StepStatus.PASSED), (False, StepStatus.FAILED)]
+)
+def test_assert_screen_step(passed: bool, status: StepStatus) -> None:
+    runner, _ = agent_runner([{"passed": passed, "reason": "because"}])
+    result = runner.run(parse_spec({"name": "a", "steps": [{"assert_screen": "home"}]}))
+    assert result.steps[0].status is status
+    assert len(result.steps[0].turns) == 1
+
+
+def test_screenshot_after_every_step_and_frame_errors_are_tolerated() -> None:
+    from tvpilot.video import FrameError  # noqa: PLC0415
+
+    class FlakyScreen(StaticScreen):
+        calls = 0
+
+        def capture(self) -> Image.Image:
+            self.calls += 1
+            if self.calls == 2:
+                raise FrameError("glitch")
+            return self.image
+
+    runner = Runner(FakeDevice(), screen=FlakyScreen(), sleep=lambda _: None)
+    result = runner.run(parse_spec({"name": "s", "steps": [{"press": "Up"}] * 3}))
+    assert [step.screenshot is not None for step in result.steps] == [True, False, True]

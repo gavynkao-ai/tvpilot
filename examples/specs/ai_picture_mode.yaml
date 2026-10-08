@@ -1,0 +1,12 @@
+name: Change picture mode with the vision agent
+description: >
+  The agent finds its own way from the home screen to the picture mode setting.
+  Needs a model: set GEMINI_API_KEY, then run
+  tvpilot run examples/specs/ai_picture_mode.yaml --device sim --report report.html
+steps:
+  - press: Home
+  - goal: Open Settings, go to Display > Picture mode, and select Movie
+    max_steps: 12
+  - assert_screen: The picture mode is set to Movie
+  - press: Home
+  - assert_screen: The home screen with app tiles is showing
