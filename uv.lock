@@ -1233,6 +1233,7 @@ capture = [
 [package.dev-dependencies]
 dev = [
     { name = "mypy" },
+    { name = "opencv-python-headless" },
     { name = "pre-commit" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -1255,6 +1256,7 @@ provides-extras = ["capture"]
 [package.metadata.requires-dev]
 dev = [
     { name = "mypy", specifier = ">=1.11" },
+    { name = "opencv-python-headless", specifier = ">=5.0.0.93" },
     { name = "pre-commit", specifier = ">=3.8" },
     { name = "pytest", specifier = ">=8.3" },
     { name = "pytest-cov", specifier = ">=5.0" },

@@ -5,11 +5,13 @@ The simulated UI has three screens:
 - **home**: a grid of app tiles followed by a Settings tile.
 - **settings**: a nested menu. Selecting a leaf records it as the menu's current value,
   e.g. ``Picture mode -> Vivid``.
-- **app**: a running app that can be played/paused; Back returns home.
+- **app**: a running app that can be played/paused; Back returns home. With ``load_time``, an
+  app first shows a loading screen with a progress bar and ignores keys other than Home.
 """
 
 import threading
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -46,6 +48,7 @@ class View:
     playing: bool
     typed_text: str
     muted: bool
+    loading: float | None = None  # app loading progress 0-1, or None when not loading
 
 
 def _menu(label: str, *children: str | MenuNode) -> MenuNode:
@@ -88,10 +91,16 @@ class SimulatedTV:
         apps: Sequence[App] = DEFAULT_APPS,
         settings: MenuNode = DEFAULT_SETTINGS,
         info: DeviceInfo = DEFAULT_INFO,
+        *,
+        load_time: float = 0.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.installed_apps = tuple(apps)
         self.settings_root = settings
         self.device_info = info
+        self.load_time = load_time
+        self._clock = clock
+        self._launched_at = 0.0
         self._lock = threading.RLock()
         self.reset()
 
@@ -113,6 +122,14 @@ class SimulatedTV:
     @property
     def tiles(self) -> list[str]:
         return [app.name for app in self.installed_apps] + [SETTINGS_TILE]
+
+    @property
+    def loading(self) -> float | None:
+        """Progress (0-1) of the app that is still loading, or ``None``."""
+        if self.screen is not Screen.APP or self.load_time <= 0:
+            return None
+        progress = (self._clock() - self._launched_at) / self.load_time
+        return progress if progress < 1 else None
 
     @property
     def current_menu(self) -> MenuNode:
@@ -139,7 +156,7 @@ class SimulatedTV:
                     self._handle_home_key(key)
                 elif self.screen is Screen.SETTINGS:
                     self._handle_settings_key(key)
-                else:
+                elif self.loading is None:
                     self._handle_app_key(key)
 
     def launch(self, app_id: str) -> None:
@@ -151,6 +168,7 @@ class SimulatedTV:
             self.screen = Screen.APP
             self.active_app = app
             self.playing = False
+            self._launched_at = self._clock()
 
     def describe(self) -> str:
         """A one-line, human-readable description of what is on screen."""
@@ -169,6 +187,8 @@ class SimulatedTV:
                 suffix = f" Current: {current}." if current else ""
                 return f"{trail}. Items: {items}. Focused: {focused}.{suffix}"
             assert self.active_app is not None
+            if self.loading is not None:
+                return f"App {self.active_app.name} is loading."
             state = "playing" if self.playing else "paused"
             return f"App {self.active_app.name} is open ({state})."
 
@@ -188,6 +208,7 @@ class SimulatedTV:
                 playing=self.playing,
                 typed_text=self.typed_text,
                 muted=self.muted,
+                loading=self.loading,
             )
 
     def snapshot(self) -> dict[str, object]:

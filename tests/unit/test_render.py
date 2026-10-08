@@ -47,3 +47,16 @@ def test_power_off_is_black(tv: SimulatedTV) -> None:
     tv.press("PowerOff")
     image = render(tv.view())
     assert image.getextrema() == ((0, 0), (0, 0), (0, 0))
+
+
+def test_loading_screen_shows_progress() -> None:
+    now = [0.0]
+    tv = SimulatedTV(load_time=2.0, clock=lambda: now[0])
+    tv.launch("1002")
+    start = render(tv.view())
+    now[0] = 1.5
+    later = render(tv.view())
+    now[0] = 3.0
+    loaded = render(tv.view())
+    assert start.tobytes() != later.tobytes()  # the progress bar moved
+    assert later.tobytes() != loaded.tobytes()

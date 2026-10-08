@@ -109,6 +109,9 @@ def _draw_settings(draw: ImageDraw.ImageDraw, view: View) -> None:
 
 def _draw_app(draw: ImageDraw.ImageDraw, view: View) -> None:
     index = view.tiles.index(view.app_name) if view.app_name in view.tiles else 0
+    if view.loading is not None:
+        _draw_loading(draw, view.app_name or "", view.loading)
+        return
     draw.rectangle((0, 0, WIDTH, HEIGHT), fill=tile_color(index, view.app_name or ""))
     _centered_text(draw, (0, 0, WIDTH, HEIGHT - 80), view.app_name or "", 84, TEXT)
     cx, cy = WIDTH // 2 - 70, HEIGHT // 2 + 80
@@ -121,6 +124,16 @@ def _draw_app(draw: ImageDraw.ImageDraw, view: View) -> None:
         status = "Paused"
     draw.text((cx + 56, cy), status, font=_font(36), fill=TEXT, anchor="lm")
     draw.text((MARGIN, HEIGHT - 60), "Play: play/pause   Back: home", font=_font(22), fill=TEXT)
+
+
+def _draw_loading(draw: ImageDraw.ImageDraw, app_name: str, progress: float) -> None:
+    _centered_text(draw, (0, 0, WIDTH, HEIGHT - 120), app_name, 64, TEXT)
+    _centered_text(draw, (0, HEIGHT // 2 - 10, WIDTH, HEIGHT // 2 + 40), "Loading…", 30, MUTED)
+    bar = (WIDTH // 2 - 240, HEIGHT // 2 + 70, WIDTH // 2 + 240, HEIGHT // 2 + 82)
+    draw.rounded_rectangle(bar, radius=6, fill=PANEL)
+    filled = bar[0] + round((bar[2] - bar[0]) * max(0.0, min(progress, 1.0)))
+    if filled > bar[0]:
+        draw.rounded_rectangle((bar[0], bar[1], filled, bar[3]), radius=6, fill=ACCENT)
 
 
 def _draw_search_bar(draw: ImageDraw.ImageDraw, text: str) -> None:

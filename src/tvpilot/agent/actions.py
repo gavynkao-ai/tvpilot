@@ -1,11 +1,11 @@
 """What the model may answer, and how replies are parsed and validated."""
 
-import re
 from typing import Any, Literal, Self, TypeVar
 
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 from tvpilot.devices.keys import normalize_key
+from tvpilot.llm.jsonutil import extract_json_object
 
 MAX_KEYS_PER_TURN = 5
 MAX_WAIT_SECONDS = 10.0
@@ -95,8 +95,6 @@ VERDICT_SCHEMA: dict[str, Any] = {
 
 T = TypeVar("T", bound=BaseModel)
 
-_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
-
 
 def parse_reply(text: str, model: type[T]) -> T:
     """Parse a JSON reply, tolerating Markdown code fences and surrounding prose.
@@ -104,12 +102,8 @@ def parse_reply(text: str, model: type[T]) -> T:
     Raises:
         ValueError: with a short description of what is wrong.
     """
-    cleaned = _FENCE.sub("", text.strip())
-    start, end = cleaned.find("{"), cleaned.rfind("}")
-    if start == -1 or end < start:
-        raise ValueError("reply contains no JSON object")
     try:
-        return model.model_validate_json(cleaned[start : end + 1])
+        return model.model_validate_json(extract_json_object(text))
     except ValidationError as e:
         first = e.errors()[0]
         message = first["msg"].removeprefix("Value error, ")

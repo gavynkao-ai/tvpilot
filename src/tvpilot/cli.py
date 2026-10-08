@@ -1,6 +1,8 @@
 """Command-line entry point: ``tvpilot``."""
 
-from collections.abc import Iterator
+import difflib
+import tempfile
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,15 +16,35 @@ from tvpilot.agent import AgentTurn, VisionAgent
 from tvpilot.devices import DeviceError, RokuDevice, TVDevice
 from tvpilot.devices.discovery import discover
 from tvpilot.devices.roku import ECP_PORT
-from tvpilot.devices.simulator import SimulatorServer
+from tvpilot.devices.simulator import SimulatedTV, SimulatorServer
+from tvpilot.generate import (
+    GenerationError,
+    Style,
+    edit_spec,
+    generate_spec,
+    spec_from_events,
+)
+from tvpilot.llm import LLMError
 from tvpilot.llm.config import SETUP_HINT, load_model
+from tvpilot.llm.openai_compat import OpenAICompatModel
+from tvpilot.record import Recorder, Recording, RecordingError, import_video
+from tvpilot.record.interactive import HELP, run_session
 from tvpilot.report import write_report
-from tvpilot.spec import Runner, SpecError, StepResult, StepStatus, TestSpec, load_spec
+from tvpilot.spec import (
+    Runner,
+    SpecError,
+    StepResult,
+    StepStatus,
+    TestSpec,
+    dump_spec,
+    load_spec,
+)
 from tvpilot.spec.models import GoalStep
 from tvpilot.video import FrameError, FrameSource, SimulatorFrameSource, URLFrameSource
 from tvpilot.video.capture import CaptureCardSource
 
 SIM = "sim"
+SIM_LOAD_TIME = 1.5  # seconds the simulated apps take to load, so pauses look realistic
 EXIT_FAILED = 1
 EXIT_USAGE = 2
 TURN_PREVIEW_CHARS = 90
@@ -55,6 +77,14 @@ ScreenOption = Annotated[
 ModelOption = Annotated[
     str | None,
     typer.Option("--model", "-m", help="Model name; overrides TVPILOT_LLM_MODEL."),
+]
+StyleOption = Annotated[
+    Style | None,
+    typer.Option(
+        "--style",
+        help="exact: replay the recorded keys and add AI checkpoints (default with a key log). "
+        "goals: describe the session as vision-agent goals (default for videos).",
+    ),
 ]
 ReportOption = Annotated[
     Path | None,
@@ -100,6 +130,7 @@ def main(
 class _Session:
     device: TVDevice
     screen: FrameSource | None
+    describe: Callable[[], str] | None = None  # text description of the screen (simulator only)
 
 
 def _split_address(address: str) -> tuple[str, int]:
@@ -125,16 +156,18 @@ def _open_screen(value: str, stack: ExitStack) -> FrameSource:
 def _open_session(target: str, screen: str | None = None) -> Iterator[_Session]:
     with ExitStack() as stack:
         source: FrameSource | None = None
+        describe = None
         if target == SIM:
-            server = stack.enter_context(SimulatorServer())
+            server = stack.enter_context(SimulatorServer(SimulatedTV(load_time=SIM_LOAD_TIME)))
             device = stack.enter_context(RokuDevice(server.host, port=server.port))
             source = SimulatorFrameSource(server.tv)
+            describe = server.tv.describe
         else:
             host, port = _split_address(target)
             device = stack.enter_context(RokuDevice(host, port=port))
         if screen:
             source = _open_screen(screen, stack)
-        yield _Session(device, source)
+        yield _Session(device, source, describe)
 
 
 def _fail(message: str, code: int = EXIT_FAILED) -> typer.Exit:
@@ -162,6 +195,8 @@ def _print_turn(turn: AgentTurn) -> None:
 
 
 def _print_retry(delay: float, reason: str) -> None:
+    if len(reason) > TURN_PREVIEW_CHARS:
+        reason = reason[: TURN_PREVIEW_CHARS - 1] + "…"
     typer.secho(f"          … waiting {delay:.0f}s to retry ({reason})", fg=typer.colors.YELLOW)
 
 
@@ -235,6 +270,179 @@ def goal(
     """Let the vision agent reach a goal on the TV."""
     spec = TestSpec(name=f"Goal: {text}", steps=[GoalStep(goal=text, max_steps=max_steps)])
     _execute(spec, device, screen, model, report)
+
+
+def _require_model(model_name: str | None) -> OpenAICompatModel:
+    model = load_model(model=model_name)
+    if model is None:
+        raise _fail(f"this needs a model: {SETUP_HINT}", EXIT_USAGE)
+    model.on_retry = _print_retry
+    return model
+
+
+def _write_spec(spec: TestSpec, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(dump_spec(spec), encoding="utf-8")
+
+
+def _spec_for_recording(
+    recording: Recording, style: Style | None, model_name: str | None, use_ai: bool
+) -> TestSpec:
+    """Generate a spec with the model if possible, else replay the recorded keys."""
+    model = load_model(model=model_name) if use_ai else None
+    if model is None:
+        if not recording.events:
+            raise _fail(
+                "no keys were recorded, so the spec has to be written by a model: " + SETUP_HINT,
+                EXIT_USAGE,
+            )
+        if use_ai:
+            typer.secho("No API key: writing a key-exact spec without checkpoints.", dim=True)
+        return spec_from_events(
+            recording.events, name=f"Recorded: {recording.name}", frames=recording.frames
+        )
+
+    model.on_retry = _print_retry
+    frames = len(recording.frames)
+    typer.echo(f"Writing the spec with {model.name} from {frames} frames…")
+    try:
+        generated = generate_spec(recording, model, style=style)
+    except GenerationError as e:
+        raise _fail(str(e)) from e
+    finally:
+        model.close()
+    if generated.note:
+        typer.secho(f"Note: {generated.note}", fg=typer.colors.YELLOW)
+    typer.secho(f"({generated.usage.total:,} tokens)", dim=True)
+    return generated.spec
+
+
+def _show_spec(spec: TestSpec, path: Path, device: str) -> None:
+    typer.echo()
+    typer.echo(dump_spec(spec).rstrip())
+    typer.echo()
+    typer.secho(f"Saved {path}", fg=typer.colors.GREEN)
+    typer.echo(f"Run it:  tvpilot run {path} --device {device}")
+
+
+@app.command()
+def record(
+    device: DeviceOption,
+    output: Annotated[
+        Path, typer.Option("--output", "-o", help="New directory for the recording.")
+    ],
+    screen: ScreenOption = None,
+    style: StyleOption = None,
+    model: ModelOption = None,
+    spec_file: Annotated[
+        Path | None,
+        typer.Option("--spec", help="Where to write the spec (default: OUTPUT/spec.yaml)."),
+    ] = None,
+    no_ai: Annotated[
+        bool, typer.Option("--no-ai", help="Write a key-exact spec without using a model.")
+    ] = False,
+    fps: Annotated[float, typer.Option(min=0.5, max=30, help="Screen samples per second.")] = 4.0,
+) -> None:
+    """Drive the TV from this keyboard while recording, then turn the session into a spec."""
+    try:
+        with _open_session(device, screen) as session:
+            if session.screen is None:
+                typer.secho(
+                    "No screen source (--screen): recording keys only.", fg=typer.colors.YELLOW
+                )
+            recorder = Recorder(output, session.screen, source_name=device, fps=fps)
+            typer.secho("Recording. Keys go to the TV.", bold=True)
+            typer.echo(HELP)
+            recorder.start()
+            try:
+                run_session(
+                    session.device,
+                    recorder,
+                    read_key=typer.getchar,
+                    read_text=lambda: str(typer.prompt("Text", default="", show_default=False)),
+                    echo=typer.echo,
+                    describe=session.describe,
+                )
+            finally:
+                recording = recorder.stop()
+    except (RecordingError, FrameError) as e:
+        raise _fail(str(e)) from e
+
+    typer.echo(
+        f"Recorded {len(recording.events)} keys and {len(recording.frames)} screen changes "
+        f"in {recording.duration:.1f}s → {output}"
+    )
+    spec = _spec_for_recording(recording, style, model, use_ai=not no_ai)
+    path = spec_file or output / "spec.yaml"
+    _write_spec(spec, path)
+    _show_spec(spec, path, device)
+
+
+@app.command()
+def generate(
+    source: Annotated[
+        Path, typer.Argument(help="A recording directory, or a video file of the TV screen.")
+    ],
+    output: Annotated[Path, typer.Option("--output", "-o", help="Spec file to write.")],
+    style: StyleOption = None,
+    model: ModelOption = None,
+    no_ai: Annotated[
+        bool, typer.Option("--no-ai", help="Write a key-exact spec without using a model.")
+    ] = False,
+    device: Annotated[str, typer.Option(help="Device shown in the 'run it' hint.")] = SIM,
+) -> None:
+    """Write a test spec from a recording or a video."""
+    try:
+        if source.is_dir():
+            spec = _spec_for_recording(Recording.load(source), style, model, use_ai=not no_ai)
+        else:
+            if no_ai:
+                raise _fail("a video has no key log, so --no-ai cannot be used", EXIT_USAGE)
+            with tempfile.TemporaryDirectory() as tmp:
+                typer.echo(f"Reading {source}…")
+                recording = import_video(source, Path(tmp) / source.stem)
+                spec = _spec_for_recording(recording, style, model, use_ai=True)
+    except RecordingError as e:
+        raise _fail(str(e)) from e
+    _write_spec(spec, output)
+    _show_spec(spec, output, device)
+
+
+@app.command()
+def edit(
+    spec_file: Annotated[Path, typer.Argument(help="Spec to change (comments are not kept).")],
+    instruction: Annotated[
+        str, typer.Argument(help="The change, e.g. 'check that Movie is selected at the end'.")
+    ],
+    model: ModelOption = None,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Save without asking.")] = False,
+) -> None:
+    """Change a spec by describing the change in words."""
+    try:
+        spec = load_spec(spec_file)
+    except SpecError as e:
+        raise _fail(str(e), EXIT_USAGE) from e
+    llm = _require_model(model)
+    try:
+        edited = edit_spec(spec, instruction, llm)
+    except (GenerationError, LLMError) as e:
+        raise _fail(str(e)) from e
+    finally:
+        llm.close()
+
+    before, after = dump_spec(spec), dump_spec(edited.spec)
+    if before == after:
+        typer.echo("No changes.")
+        return
+    for line in difflib.unified_diff(
+        before.splitlines(), after.splitlines(), str(spec_file), "edited", lineterm=""
+    ):
+        color = {"+": typer.colors.GREEN, "-": typer.colors.RED}.get(line[:1])
+        typer.secho(line, fg=color if not line.startswith(("+++", "---")) else None)
+    if not yes and not typer.confirm("Save?", default=True):
+        raise typer.Exit
+    _write_spec(edited.spec, spec_file)
+    typer.secho(f"Saved {spec_file}", fg=typer.colors.GREEN)
 
 
 @app.command()
@@ -318,7 +526,7 @@ def sim(
     port: Annotated[int, typer.Option(help="Port to listen on.")] = ECP_PORT,
 ) -> None:
     """Run the simulated TV as a standalone ECP server."""
-    server = SimulatorServer(host=host, port=port)
+    server = SimulatorServer(SimulatedTV(load_time=SIM_LOAD_TIME), host=host, port=port)
     address = f"{server.host}:{server.port}"
     typer.echo(f"Simulated TV listening on http://{address}  (Ctrl+C to stop)")
     typer.echo(f"Try: tvpilot apps --device {address}")

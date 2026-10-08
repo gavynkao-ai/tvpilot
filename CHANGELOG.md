@@ -5,8 +5,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Screen-change detection counts changed pixels instead of averaging the difference, so small
+  changes such as a play/pause icon are detected.
+
 ### Added
 
+- `tvpilot record`: drive the TV from the keyboard while the screen changes and keys are
+  recorded on one timeline, then turned into a spec.
+- `tvpilot generate`: write a spec from a recording or a video file (`exact` or `goals` style).
+  In `exact` style the model's keys are verified against the recording, with a key-exact
+  fallback; waits are kept only where the screen was loading.
+- `tvpilot edit`: change a spec from a natural-language instruction, with a diff to confirm.
+- Simulated apps can take time to load (1.5s in the CLI), with a loading screen.
 - Vision agent: screenshot → model → validated structured action → remote keys, with screen
   settling, unchanged-screen detection, turn and token budgets, and one retry on invalid replies.
 - `goal` and `assert_screen` spec steps, and the `tvpilot goal` command.

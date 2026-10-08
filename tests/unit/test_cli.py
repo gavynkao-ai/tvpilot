@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import typer
 from PIL import Image
 from typer.testing import CliRunner
 
@@ -12,6 +13,8 @@ from tvpilot.cli import app
 from tvpilot.devices.discovery import DiscoveredDevice
 from tvpilot.devices.simulator import SimulatorServer
 from tvpilot.llm import ScriptedModel
+from tvpilot.record import Recorder
+from tvpilot.spec import load_spec
 
 runner = CliRunner()
 
@@ -216,3 +219,167 @@ def test_screenshot_needs_a_screen() -> None:
         result = runner.invoke(app, ["screenshot", "-d", f"{server.host}:{server.port}"])
     assert result.exit_code == cli.EXIT_USAGE
     assert "no screen source" in result.output
+
+
+# --- recording and generation --------------------------------------------------------------
+
+
+def press_keys(monkeypatch: pytest.MonkeyPatch, keys: list[str]) -> None:
+    pending = iter(keys)
+    monkeypatch.setattr(typer, "getchar", lambda: next(pending))
+
+
+def test_record_without_ai(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    press_keys(monkeypatch, ["\x1b[B", "\x1b[C", "\r", "q"])
+    out = tmp_path / "session"
+    result = runner.invoke(app, ["record", "-d", "sim", "-o", str(out), "--no-ai"])
+    assert result.exit_code == 0, result.output
+    assert "Down  →  Home screen" in result.output
+    assert "Recorded 3 keys" in result.output
+    spec = load_spec(out / "spec.yaml")
+    assert spec.name == "Recorded: session"
+    assert [step.label() for step in spec.steps] == ["press Down", "press Right", "press Select"]
+    assert (out / "recording.json").exists()
+    assert "tvpilot run" in result.output
+
+
+def test_record_falls_back_without_api_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    press_keys(monkeypatch, ["h", "q"])
+    spec_path = tmp_path / "custom.yaml"
+    result = runner.invoke(
+        app, ["record", "-d", "sim", "-o", str(tmp_path / "r"), "--spec", str(spec_path)]
+    )
+    assert result.exit_code == 0, result.output
+    assert "No API key: writing a key-exact spec" in result.output
+    assert spec_path.exists()
+
+
+def test_record_into_existing_directory(tmp_path: Path) -> None:
+    (tmp_path / "file").write_text("x")
+    result = runner.invoke(app, ["record", "-d", "sim", "-o", str(tmp_path)])
+    assert result.exit_code == cli.EXIT_FAILED
+    assert "not empty" in result.output
+
+
+def test_record_with_no_keys_and_no_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    press_keys(monkeypatch, ["q"])
+    result = runner.invoke(app, ["record", "-d", "sim", "-o", str(tmp_path / "r")])
+    assert result.exit_code == cli.EXIT_USAGE
+    assert "no keys were recorded" in result.output
+
+
+def test_generate_from_recording_with_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    press_keys(monkeypatch, ["\x1b[C", "\r", "q"])
+    rec = tmp_path / "rec"
+    assert runner.invoke(app, ["record", "-d", "sim", "-o", str(rec), "--no-ai"]).exit_code == 0
+    reply = {
+        "name": "Open TubeView",
+        "steps": [{"press": "Right"}, {"press": "Select"}, {"assert_screen": "TubeView open"}],
+    }
+    use_model(monkeypatch, [reply])
+    out = tmp_path / "ai.yaml"
+    result = runner.invoke(app, ["generate", str(rec), "-o", str(out)])
+    assert result.exit_code == 0, result.output
+    assert "Writing the spec with scripted" in result.output
+    assert load_spec(out).name == "Open TubeView"
+
+
+def test_generate_notes_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    press_keys(monkeypatch, ["\r", "q"])
+    rec = tmp_path / "rec"
+    runner.invoke(app, ["record", "-d", "sim", "-o", str(rec), "--no-ai"])
+    use_model(monkeypatch, ["{}", "{}"])
+    result = runner.invoke(app, ["generate", str(rec), "-o", str(tmp_path / "s.yaml")])
+    assert result.exit_code == 0, result.output
+    assert "Note: used the recorded keys without AI checkpoints" in result.output
+
+
+def test_generate_goals_without_frames_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec = tmp_path / "rec"
+    Recorder(rec).finish(1.0)
+    use_model(monkeypatch, [])
+    result = runner.invoke(app, ["generate", str(rec), "-o", str(tmp_path / "s.yaml")])
+    assert result.exit_code == cli.EXIT_FAILED
+    assert "needs screen frames" in result.output
+
+
+def test_generate_from_video(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import cv2  # noqa: PLC0415
+    import numpy as np  # noqa: PLC0415
+
+    video = tmp_path / "clip.mp4"
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter.fourcc(*"mp4v"), 10, (160, 90))
+    for level in [0] * 10 + [220] * 10:
+        writer.write(np.full((90, 160, 3), level, dtype=np.uint8))
+    writer.release()
+
+    reply = {"name": "From video", "steps": [{"goal": "Open the app"}]}
+    use_model(monkeypatch, [reply])
+    out = tmp_path / "v.yaml"
+    result = runner.invoke(app, ["generate", str(video), "-o", str(out)])
+    assert result.exit_code == 0, result.output
+    assert load_spec(out).steps[0].label() == "goal: Open the app"
+
+    no_ai = runner.invoke(app, ["generate", str(video), "-o", str(out), "--no-ai"])
+    assert no_ai.exit_code == cli.EXIT_USAGE
+
+
+def test_generate_bad_source(tmp_path: Path) -> None:
+    result = runner.invoke(app, ["generate", str(tmp_path), "-o", str(tmp_path / "s.yaml")])
+    assert result.exit_code == cli.EXIT_FAILED
+    assert "not a recording" in result.output
+
+
+def test_edit_shows_diff_and_saves(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = tmp_path / "s.yaml"
+    spec.write_text("name: x\nsteps:\n  - press: Home\n")
+    use_model(monkeypatch, [{"name": "x", "steps": [{"press": "Home"}, {"press": "Down"}]}])
+    result = runner.invoke(app, ["edit", str(spec), "add Down", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert "+- press: Down" in result.output
+    assert len(load_spec(spec).steps) == 2
+
+
+def test_edit_can_be_declined(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = tmp_path / "s.yaml"
+    spec.write_text("name: x\nsteps:\n  - press: Home\n")
+    use_model(monkeypatch, [{"name": "x", "steps": [{"press": "Back"}]}])
+    result = runner.invoke(app, ["edit", str(spec), "use Back"], input="n\n")
+    assert result.exit_code == 0
+    assert "press: Home" in spec.read_text()
+
+
+def test_edit_without_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = tmp_path / "s.yaml"
+    spec.write_text("name: x\nsteps:\n  - press: Home\n")
+    use_model(monkeypatch, [{"name": "x", "steps": [{"press": "Home"}]}])
+    result = runner.invoke(app, ["edit", str(spec), "nothing"])
+    assert "No changes." in result.output
+
+
+@pytest.mark.parametrize(
+    ("setup", "message", "code"),
+    [
+        ("name: x\nsteps: []\n", "invalid spec", cli.EXIT_USAGE),
+        ("name: x\nsteps:\n  - press: Home\n", "this needs a model", cli.EXIT_USAGE),
+    ],
+)
+def test_edit_errors(tmp_path: Path, setup: str, message: str, code: int) -> None:
+    spec = tmp_path / "s.yaml"
+    spec.write_text(setup)
+    result = runner.invoke(app, ["edit", str(spec), "x"])
+    assert result.exit_code == code
+    assert message in result.output
+
+
+def test_edit_model_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = tmp_path / "s.yaml"
+    spec.write_text("name: x\nsteps:\n  - press: Home\n")
+    use_model(monkeypatch, [])
+    result = runner.invoke(app, ["edit", str(spec), "x"])
+    assert result.exit_code == cli.EXIT_FAILED
+    assert "model error" in result.output

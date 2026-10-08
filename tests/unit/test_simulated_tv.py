@@ -123,3 +123,35 @@ def test_key_log_and_reset(tv: SimulatedTV) -> None:
     tv.reset()
     assert tv.key_log == []
     assert tv.screen is Screen.HOME
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_apps_load_and_ignore_keys_while_loading() -> None:
+    clock = Clock()
+    tv = SimulatedTV(load_time=2.0, clock=clock)
+    tv.launch("1003")
+    assert tv.loading == 0.0
+    assert tv.describe() == "App MusicBox is loading."
+    tv.press("Play")
+    assert not tv.playing  # ignored while loading
+    clock.now = 1.0
+    assert tv.view().loading == 0.5
+    clock.now = 2.0
+    assert tv.loading is None
+    tv.press("Play")
+    assert tv.describe() == "App MusicBox is open (playing)."
+
+
+def test_home_works_while_loading() -> None:
+    tv = SimulatedTV(load_time=5.0, clock=Clock())
+    tv.launch("1001")
+    tv.press("Home")
+    assert tv.screen is Screen.HOME
+    assert tv.loading is None

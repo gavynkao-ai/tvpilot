@@ -22,7 +22,10 @@ remote keys, and checks the result.
 - **Built-in TV simulator**: try everything without hardware; run end-to-end tests in CI.
 - **Bring your own LLM**: Gemini by default, or any OpenAI-compatible endpoint (OpenAI, Ollama,
   OpenRouter, ...).
-- *Planned*: record a session on the TV and have the LLM turn it into a test spec.
+- **Record → test**: operate the TV from your keyboard while TVPilot records the screen and the
+  keys; the model turns the session into a spec with named steps and screen checkpoints, and the
+  replayed keys are verified to match the recording exactly. Videos of the screen work too.
+- **Edit in words**: `tvpilot edit spec.yaml "check that Movie is selected at the end"`.
 
 The first supported platform is Roku, through the public
 [External Control Protocol (ECP)](https://developer.roku.com/docs/developer-program/dev-tools/external-control-api.md).
@@ -92,6 +95,54 @@ Other providers: set `TVPILOT_LLM_API_KEY`, `TVPILOT_LLM_BASE_URL`, and `TVPILOT
 > when the provider asks it to; if the provider asks for a long wait (a daily quota), the step fails
 > with that message instead.
 
+## Record → test
+
+```bash
+uv run tvpilot record --device sim --output recordings/picture-mode
+```
+
+Arrow keys, Enter, Backspace, `h` (Home), Space (Play), and `t` (type text) go to the TV; `q`
+finishes. TVPilot stores every screen change and every key on one timeline, then writes
+`recordings/picture-mode/spec.yaml`:
+
+```yaml
+name: Change Picture Mode to Movie and Start MusicBox
+steps:
+- press: Down
+- press: Right
+- assert_screen: Home screen with Settings focused
+- press: Select
+...
+- press: Select
+- wait: 2.5
+- assert_screen: MusicBox app open in Paused state
+```
+
+[`examples/specs/recorded_session.yaml`](examples/specs/recorded_session.yaml) is a complete
+spec generated this way; replaying it passes 23/23 steps.
+
+How it works:
+
+- **Keys are kept exact.** The model names the steps and adds `assert_screen` checkpoints, but
+  its spec is rejected unless its `press`/`type` steps send exactly the recorded keys. After two
+  rejections, TVPilot falls back to the recorded keys without checkpoints, and says so.
+- **Only real loading becomes a wait.** A pause is kept only if the screen was still changing
+  during it (an app loading), and is sized to cover that; pauses where you were just looking at
+  the screen are dropped.
+- **Keyframes, not every frame.** Only screen changes are stored, and frames that were
+  mid-animation are dropped before the model sees them.
+
+Other ways in:
+
+```bash
+tvpilot generate recordings/picture-mode -o spec.yaml        # regenerate, e.g. --style goals
+tvpilot generate phone-video.mp4 -o spec.yaml               # a video: written as vision goals
+tvpilot record -d 192.168.1.20 --screen 0 -o rec            # real TV + HDMI capture card
+tvpilot edit spec.yaml "wait for the app to load before checking"
+```
+
+Without an API key (or with `--no-ai`), `record` writes the key-exact spec without checkpoints.
+
 ## Test specs
 
 A spec is a YAML file with a name and a list of steps. Each step has one action:
@@ -126,6 +177,9 @@ error: my_test.yaml: invalid spec
 |---|---|
 | `tvpilot run SPEC -d DEVICE` | Run a test spec; exit code 1 if a step fails, 2 if the spec is invalid |
 | `tvpilot goal TEXT -d DEVICE` | Let the vision agent reach a goal |
+| `tvpilot record -d DEVICE -o DIR` | Drive the TV from the keyboard while recording; writes a spec |
+| `tvpilot generate SOURCE -o SPEC` | Write a spec from a recording directory or a video |
+| `tvpilot edit SPEC "change"` | Change a spec by describing the change |
 | `tvpilot screenshot -d DEVICE` | Save the current screen |
 | `tvpilot press KEY... -d DEVICE` | Press remote keys |
 | `tvpilot apps -d DEVICE` | List installed apps |
