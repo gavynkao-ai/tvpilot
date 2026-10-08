@@ -14,7 +14,7 @@ from tvpilot.video import (
     wait_for_stable,
 )
 from tvpilot.video.capture import CaptureCardSource
-from tvpilot.video.frames import difference, signature
+from tvpilot.video.frames import CHANGE_THRESHOLD, difference, signature
 
 
 def solid(color: tuple[int, int, int], size: tuple[int, int] = (1280, 720)) -> Image.Image:
@@ -58,7 +58,7 @@ def test_encode_jpeg_never_upscales() -> None:
 def test_difference_and_blank() -> None:
     dark, light = solid((0, 0, 0)), solid((200, 200, 200))
     assert difference(signature(dark), signature(dark)) == 0
-    assert difference(signature(dark), signature(light)) > 100
+    assert difference(signature(dark), signature(light)) == 1.0
     assert is_blank(dark)
     assert not is_blank(light)
 
@@ -73,10 +73,20 @@ def test_wait_for_stable_returns_once_frames_match() -> None:
 
 
 def test_wait_for_stable_gives_up_at_timeout() -> None:
-    frames = [solid((n * 10 % 256, 0, 0)) for n in range(100)]
+    frames = [solid((255 * (n % 2),) * 3) for n in range(100)]  # flickers forever
     clock = FakeClock()
     wait_for_stable(ScriptedSource(frames), timeout=2, interval=0.5, sleep=clock.sleep, clock=clock)
     assert clock.now == 2
+
+
+def test_small_changes_count_but_noise_does_not(tv: SimulatedTV) -> None:
+    source = SimulatorFrameSource(tv)
+    tv.launch("1001")
+    paused = signature(source.capture())
+    tv.press("Play")  # only the play/pause icon and its label change
+    assert difference(paused, signature(source.capture())) > CHANGE_THRESHOLD
+    noisy = source.capture().point(lambda v: min(255, v + 10))  # uniform brightness shift
+    assert difference(signature(source.capture()), signature(noisy)) < CHANGE_THRESHOLD
 
 
 def test_simulator_source_tracks_state(tv: SimulatedTV) -> None:

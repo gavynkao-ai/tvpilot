@@ -169,7 +169,7 @@ def test_check_model_error(tv: SimulatedTV, roku: RokuDevice) -> None:
 
 
 def test_agent_settles_before_looking(tv: SimulatedTV, roku: RokuDevice) -> None:
-    frames = [Image.new("RGB", (64, 36), (n * 40, 0, 0)) for n in range(4)]
+    frames = [Image.new("RGB", (64, 36), (n * 80,) * 3) for n in range(4)]
 
     class Animated:
         captures = 0

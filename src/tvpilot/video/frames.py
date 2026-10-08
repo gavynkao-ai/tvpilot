@@ -11,8 +11,11 @@ from PIL import Image, ImageChops, ImageStat
 from tvpilot.devices.simulator import SimulatedTV
 from tvpilot.devices.simulator.render import render
 
-SIGNATURE_SIZE = (64, 36)
-CHANGE_THRESHOLD = 1.5  # mean absolute difference (0-255) on the grayscale signature
+SIGNATURE_SIZE = (160, 90)
+PIXEL_CHANGE_LEVEL = 24  # a signature pixel "changed" if it moved by more than this (0-255)
+# Fraction of changed signature pixels that counts as a screen change. Small enough to catch an
+# icon swap (a play/pause toggle is ~0.002), large enough to ignore capture and JPEG noise.
+CHANGE_THRESHOLD = 0.001
 BLANK_THRESHOLD = 12.0  # mean brightness (0-255) below which a frame counts as blank
 
 
@@ -63,8 +66,9 @@ def signature(image: Image.Image) -> Image.Image:
 
 
 def difference(a: Image.Image, b: Image.Image) -> float:
-    """Mean absolute pixel difference between two signatures (0-255)."""
-    return float(ImageStat.Stat(ImageChops.difference(a, b)).mean[0])
+    """Fraction (0-1) of signature pixels that changed noticeably between two signatures."""
+    changed = ImageChops.difference(a, b).point(lambda v: 255 if v > PIXEL_CHANGE_LEVEL else 0)
+    return changed.histogram()[255] / (a.width * a.height)
 
 
 def is_blank(image: Image.Image) -> bool:
