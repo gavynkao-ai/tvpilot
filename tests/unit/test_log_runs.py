@@ -164,7 +164,9 @@ def test_bad_log_source(tmp_path: Path) -> None:
 
 
 def test_unreachable_log_source_warns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cli, "LOG_CONNECT_WAIT", 0.5)
+    # Long enough for the refusal: Windows retries a refused connection for about 2 seconds.
+    # The wait ends as soon as the first attempt fails, so this does not slow other systems.
+    monkeypatch.setattr(cli, "LOG_CONNECT_WAIT", 10)
     spec = tmp_path / "spec.yaml"
     spec.write_text("name: x\nsteps:\n  - press: Right\n")
     result = runner.invoke(app, ["run", str(spec), "-d", "sim", "--log", "telnet://127.0.0.1:1"])

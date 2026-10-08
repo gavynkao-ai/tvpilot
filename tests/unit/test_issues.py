@@ -251,6 +251,7 @@ def test_default_data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.setenv("TVPILOT_DATA_DIR", str(tmp_path))
     assert default_data_dir() == tmp_path
     monkeypatch.delenv("TVPILOT_DATA_DIR")
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setenv("XDG_DATA_HOME", "/xdg")
     assert default_data_dir() == Path("/xdg/tvpilot")
     monkeypatch.setattr(sys, "platform", "win32")

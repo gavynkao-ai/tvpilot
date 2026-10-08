@@ -134,7 +134,11 @@ def test_open_errors(client: TestClient, state: WebState) -> None:
     assert client.post("/api/logs", json={"source": "sim"}).status_code == 400
 
 
-def test_unreachable_source_reports_its_error(client: TestClient) -> None:
+def test_unreachable_source_reports_its_error(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows retries a refused connection for about 2 seconds before reporting it.
+    monkeypatch.setattr(web_logs, "CONNECT_WAIT", 10)
     with socket.create_server(("127.0.0.1", 0)) as server:
         port = server.getsockname()[1]
     opened = client.post("/api/logs", json={"source": f"telnet://127.0.0.1:{port}"}).json()
