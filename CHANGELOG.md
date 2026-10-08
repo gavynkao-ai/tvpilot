@@ -14,6 +14,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Issue detection: upload a video or image of a known problem (or use the live screen) as a
+  pattern; while watching, every screen is compared with the patterns using OpenCV, and a match
+  becomes an issue with the screenshot, the matched sample, and the debug log around it, shown
+  in a new Issues tab with a browser notification. `tvpilot watch` and `tvpilot patterns` do the
+  same from the terminal. Needs `tvpilot[capture]`. The simulator gained a crash screen
+  (`crash` in its console) to try it.
+- Model settings in the web UI: choose a provider (Gemini, OpenAI, OpenRouter, Ollama, or any
+  OpenAI-compatible endpoint), enter the model and API key, and test it with an image. The key
+  is never sent back to the page; "Remember on this computer" saves it in the user's config
+  folder (outside the project), where the CLI finds it too. Environment variables still win.
 - English and Traditional Chinese in the web UI, switched from the top bar; the choice is
   remembered, and the browser's language is used the first time.
 - Debug logs from UART (serial), Telnet, and SSH consoles: a Logs tab in the web UI (several

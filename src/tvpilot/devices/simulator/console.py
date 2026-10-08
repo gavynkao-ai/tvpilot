@@ -72,6 +72,6 @@ class SimulatorConsole:
         elif command == "keys":
             self._print("last keys: " + (" ".join(self.tv.key_log[-20:]) or "(none)"))
         elif command == "crash":
-            self._print("Kernel panic - not syncing: simulated crash (the 'crash' command)")
+            self.tv.fail("simulated crash (the 'crash' command)")
         else:
             self._print(f"sh: {command.split(maxsplit=1)[0]}: not found")

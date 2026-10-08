@@ -143,6 +143,12 @@ full trace.
 Other providers: set `TVPILOT_LLM_API_KEY`, `TVPILOT_LLM_BASE_URL`, and `TVPILOT_LLM_MODEL`.
 `--model` overrides the model for one run.
 
+Or set it up in the web UI: **Model** in the top bar lets you pick a provider (Gemini, OpenAI,
+OpenRouter, Ollama, or another OpenAI-compatible endpoint), enter the model and key, and
+**Test** it with a small image. The key never goes back to the browser. **Remember on this
+computer** saves it to `~/.config/tvpilot/config.json` (`%APPDATA%\tvpilot` on Windows), outside
+your project, and the CLI uses it too. Environment variables and `.env` take precedence.
+
 > Free-tier Gemini keys have low per-minute and per-day request limits. TVPilot waits and retries
 > when the provider asks it to; if the provider asks for a long wait (a daily quota), the step fails
 > with that message instead.
@@ -163,6 +169,8 @@ Opens `http://localhost:8000` with:
   other specs and ready to open in the editor.
 - **Chat** with the assistant (below).
 - **Logs**: debug consoles over UART, Telnet, or SSH (see [Debug logs](#debug-logs)).
+- **Issues**: watch the TV for known problems and keep the evidence (see
+  [Issue detection](#issue-detection)).
 - **English or 中文**: switch the page language from the top bar.
 - **Stop** any run or goal; it stops at the next step or agent turn.
 - An HTML **report** for every run.
@@ -283,6 +291,41 @@ steps:
 Try it without hardware: `tvpilot serve -d sim` opens the simulator's console, which prints
 every key and app launch; type `crash` in it to see a failing log check.
 
+## Issue detection
+
+Teach TVPilot what a problem looks like, then let it watch the TV: whenever a similar screen
+appears, it saves an issue with the screenshot, the sample it matched, and the debug log from
+30 seconds before to 5 seconds after, and notifies you in the browser. Needs OpenCV:
+`pip install 'tvpilot[capture]'`.
+
+1. **Add a pattern** in the **Issues** tab: upload a video or an image of the problem (a crash
+   screen, corrupted video, a black screen), or click **Use current screen** while it is showing.
+   From a video, TVPilot keeps the visibly different frames; remove any that show a normal
+   screen.
+2. **Start watching.** Each check compares the screen with every pattern (OpenCV: normalized
+   correlation of a small grayscale thumbnail, plus a color histogram) and shows the scores live.
+3. **Issues** appear with a notification. Open one to compare the screen with the sample and
+   read the log; close or delete it when handled.
+
+A pattern must match on two checks in a row (adjustable), and a problem that stays on screen is
+one issue; the same pattern raises again only after the screen recovered and a minute passed.
+Lower a pattern's threshold (default 0.90) if it misses the problem, raise it if it fires on
+normal screens. Samples taken from the same video source (capture card or screenshots) match
+best; a phone video of the TV works only roughly.
+
+```bash
+uv run tvpilot patterns add crash.mp4 --name "Decoder crash"
+uv run tvpilot patterns list
+uv run tvpilot watch -d 192.168.1.20 --screen 0 --log serial:/dev/ttyUSB0
+uv run tvpilot serve -d 192.168.1.20 --screen 0 --watch     # start watching with the web UI
+```
+
+Patterns and issues are kept in your user data folder (`~/.local/share/tvpilot`,
+`%LOCALAPPDATA%\tvpilot` on Windows; `--data-dir` or `TVPILOT_DATA_DIR` to change it), not in
+your project. To try it on the simulator: run `tvpilot serve -d sim`, type `crash` in the Logs
+tab, add the crash screen with **Use current screen**, press Home, start watching, and type
+`crash` again.
+
 ## Test specs
 
 A spec is a YAML file with a name and a list of steps. Each step has one action:
@@ -327,6 +370,8 @@ error: my_test.yaml: invalid spec
 | `tvpilot discover` | Find Roku devices with SSDP |
 | `tvpilot serve -d DEVICE` | Open the web UI |
 | `tvpilot logs SOURCE...` | Follow debug logs from UART, Telnet, or SSH consoles |
+| `tvpilot watch -d DEVICE` | Watch the screen for known problems and save issues |
+| `tvpilot patterns add\|list\|remove` | Manage the known-problem patterns |
 | `tvpilot sim [--port 8060]` | Run the simulated TV as a standalone server |
 
 ## Roadmap

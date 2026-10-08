@@ -7,6 +7,9 @@ The simulated UI has three screens:
   e.g. ``Picture mode -> Vivid``.
 - **app**: a running app that can be played/paused; Back returns home. With ``load_time``, an
   app first shows a loading screen with a progress bar and ignores keys other than Home.
+
+:meth:`SimulatedTV.fail` puts up a corrupted "system error" screen over everything (the console's
+``crash`` command does this), for trying issue detection; Home clears it.
 """
 
 import threading
@@ -49,6 +52,7 @@ class View:
     typed_text: str
     muted: bool
     loading: float | None = None  # app loading progress 0-1, or None when not loading
+    error: str | None = None  # a system error screen covers everything
 
 
 def _menu(label: str, *children: str | MenuNode) -> MenuNode:
@@ -119,6 +123,7 @@ class SimulatedTV:
             self.typed_text = ""
             self.selections: dict[str, str] = {}
             self.key_log: list[str] = []
+            self.error: str | None = None
 
     def add_console_listener(self, listener: Callable[[str], None]) -> None:
         """Call ``listener`` with each line the TV writes to its debug console."""
@@ -136,6 +141,12 @@ class SimulatedTV:
             listeners = list(self._console_listeners)
         for listener in listeners:
             listener(message)
+
+    def fail(self, message: str) -> None:
+        """Show a system error screen until Home is pressed."""
+        with self._lock:
+            self.error = message
+        self.console(f"Kernel panic - not syncing: {message}")
 
     @property
     def tiles(self) -> list[str]:
@@ -167,6 +178,12 @@ class SimulatedTV:
                     self.power_on = True
                     self.console("power: on")
                 return
+            if self.error is not None:
+                if key == "Home":
+                    self.error = None
+                    self.console("system: recovered")
+                    self._go_home()
+                return
             if key.startswith(LITERAL_PREFIX):
                 self.typed_text += key[len(LITERAL_PREFIX) :]
             elif key.startswith("Input"):
@@ -196,6 +213,8 @@ class SimulatedTV:
         with self._lock:
             if not self.power_on:
                 return "The TV is off."
+            if self.error is not None:
+                return f"System error screen: {self.error}."
             if self.screen is Screen.HOME:
                 tiles = ", ".join(self.tiles)
                 return f"Home screen. Tiles: {tiles}. Focused: {self.tiles[self.focus]}."
@@ -230,6 +249,7 @@ class SimulatedTV:
                 typed_text=self.typed_text,
                 muted=self.muted,
                 loading=self.loading,
+                error=self.error,
             )
 
     def snapshot(self) -> dict[str, object]:
@@ -246,6 +266,7 @@ class SimulatedTV:
                 "input": self.input_source,
                 "typed_text": self.typed_text,
                 "power_on": self.power_on,
+                "error": self.error,
             }
 
     def _menu_trail(self) -> list[str]:

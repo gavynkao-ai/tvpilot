@@ -1,36 +1,177 @@
-"""Pick a model from environment variables.
+"""Pick a model: from settings made in the web UI, the environment, or the saved config file.
 
 Precedence:
 
-1. ``TVPILOT_LLM_API_KEY`` with ``TVPILOT_LLM_BASE_URL`` (default: Gemini) and
-   ``TVPILOT_LLM_MODEL`` — any OpenAI-compatible endpoint.
-2. ``GEMINI_API_KEY`` — Gemini with the default model.
+1. Settings passed in (the web UI's Model settings, for the running server).
+2. ``TVPILOT_LLM_API_KEY`` with ``TVPILOT_LLM_BASE_URL`` (default: Gemini) and
+   ``TVPILOT_LLM_MODEL`` — any OpenAI-compatible endpoint; or ``GEMINI_API_KEY`` for Gemini.
+   A ``.env`` file counts as the environment.
+3. The settings saved from the web UI with "Remember on this computer", in
+   ``~/.config/tvpilot/config.json`` (``%APPDATA%\\tvpilot`` on Windows; ``TVPILOT_CONFIG_DIR``
+   overrides). The file is outside any project, so it cannot be committed by accident.
 """
 
+import contextlib
+import json
 import os
+import sys
 from collections.abc import Mapping
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from typing import Literal
 
 from tvpilot.llm.openai_compat import OpenAICompatModel
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 DEFAULT_MODEL = "gemini-3.5-flash"
+CONFIG_FILE = "config.json"
 
 SETUP_HINT = (
     "set GEMINI_API_KEY (or TVPILOT_LLM_API_KEY + TVPILOT_LLM_BASE_URL for another provider) "
-    "in the environment or in a .env file"
+    "in the environment or in a .env file, or enter a key in the web UI's Model settings"
 )
 
+Source = Literal["web", "environment", "saved"]
 
-def load_model(
-    env: Mapping[str, str] | None = None, *, model: str | None = None
-) -> OpenAICompatModel | None:
-    """Build the configured model, or return ``None`` if no API key is set."""
+
+@dataclass(frozen=True)
+class Provider:
+    id: str
+    label: str
+    base_url: str
+    model: str = ""  # suggested model; empty when the user should choose
+    needs_key: bool = True
+
+
+PROVIDERS: tuple[Provider, ...] = (
+    Provider("gemini", "Google Gemini", GEMINI_BASE_URL, DEFAULT_MODEL),
+    Provider("openai", "OpenAI", "https://api.openai.com/v1"),
+    Provider("openrouter", "OpenRouter", "https://openrouter.ai/api/v1"),
+    Provider("ollama", "Ollama (local)", "http://localhost:11434/v1", needs_key=False),
+    Provider("custom", "Other (OpenAI-compatible)", ""),
+)
+LOCAL_KEY = "local"  # sent to providers that need no key, such as Ollama
+
+
+@dataclass(frozen=True)
+class ModelSettings:
+    """Where to send requests, and the key. Never shown or logged with the key."""
+
+    base_url: str
+    model: str
+    api_key: str
+    provider: str = "custom"
+
+    @property
+    def key_hint(self) -> str:
+        """The key's last characters, enough to recognize it."""
+        if not self.api_key or self.api_key == LOCAL_KEY:
+            return ""
+        return "…" + self.api_key[-4:] if len(self.api_key) > 8 else "…"  # noqa: PLR2004
+
+    def __repr__(self) -> str:  # keep the key out of tracebacks and logs
+        return (
+            f"ModelSettings(provider={self.provider!r}, base_url={self.base_url!r}, "
+            f"model={self.model!r}, api_key={'<set>' if self.api_key else '<empty>'})"
+        )
+
+
+def config_dir(env: Mapping[str, str] | None = None) -> Path:
+    env = os.environ if env is None else env
+    if env.get("TVPILOT_CONFIG_DIR"):
+        return Path(env["TVPILOT_CONFIG_DIR"])
+    if sys.platform == "win32" and env.get("APPDATA"):
+        return Path(env["APPDATA"]) / "tvpilot"
+    base = env.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "tvpilot"
+
+
+def config_path() -> Path:
+    return config_dir() / CONFIG_FILE
+
+
+def load_saved() -> ModelSettings | None:
+    """The settings saved from the web UI, if any (a broken file counts as none)."""
+    try:
+        data = json.loads(config_path().read_text(encoding="utf-8"))["llm"]
+        settings = ModelSettings(
+            base_url=str(data["base_url"]),
+            model=str(data["model"]),
+            api_key=str(data.get("api_key", "")),
+            provider=str(data.get("provider", "custom")),
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return settings if settings.base_url and settings.model else None
+
+
+def save_settings(settings: ModelSettings) -> Path:
+    """Write the settings to the user's config file, readable only by this user."""
+    path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {"llm": asdict(settings)}
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        json.dump(data, file, indent=2)
+    with contextlib.suppress(OSError):  # not supported everywhere (e.g. some Windows setups)
+        path.chmod(0o600)
+    return path
+
+
+def forget_saved() -> bool:
+    """Delete the saved settings; True if there were any."""
+    try:
+        config_path().unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def from_environment(env: Mapping[str, str] | None = None) -> ModelSettings | None:
     env = os.environ if env is None else env
     api_key = env.get("TVPILOT_LLM_API_KEY") or env.get("GEMINI_API_KEY")
     if not api_key:
         return None
-    return OpenAICompatModel(
-        base_url=env.get("TVPILOT_LLM_BASE_URL") or GEMINI_BASE_URL,
-        model=model or env.get("TVPILOT_LLM_MODEL") or DEFAULT_MODEL,
+    base_url = env.get("TVPILOT_LLM_BASE_URL") or GEMINI_BASE_URL
+    return ModelSettings(
+        base_url=base_url,
+        model=env.get("TVPILOT_LLM_MODEL") or DEFAULT_MODEL,
         api_key=api_key,
+        provider=next((p.id for p in PROVIDERS if p.base_url == base_url), "custom"),
     )
+
+
+def resolve_settings(
+    env: Mapping[str, str] | None = None, *, override: ModelSettings | None = None
+) -> tuple[ModelSettings, Source] | None:
+    """The settings to use and where they came from, or None if no model is configured."""
+    if override is not None:
+        return override, "web"
+    found = from_environment(env)
+    if found is not None:
+        return found, "environment"
+    saved = load_saved()
+    return (saved, "saved") if saved is not None else None
+
+
+def build_model(settings: ModelSettings) -> OpenAICompatModel:
+    return OpenAICompatModel(
+        base_url=settings.base_url, model=settings.model, api_key=settings.api_key or LOCAL_KEY
+    )
+
+
+def load_model(
+    env: Mapping[str, str] | None = None,
+    *,
+    model: str | None = None,
+    settings: ModelSettings | None = None,
+) -> OpenAICompatModel | None:
+    """Build the configured model, or return ``None`` if none is configured.
+
+    ``model`` replaces the model name of whichever settings are used.
+    """
+    resolved = resolve_settings(env, override=settings)
+    if resolved is None:
+        return None
+    found = resolved[0]
+    return build_model(replace(found, model=model) if model else found)

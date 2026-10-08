@@ -16,6 +16,7 @@ from tvpilot.devices.simulator import SimulatorServer
 from tvpilot.llm import ScriptedModel
 from tvpilot.record import Recorder
 from tvpilot.spec import load_spec
+from tvpilot.web import WebState, create_app
 
 runner = CliRunner()
 
@@ -383,15 +384,16 @@ def test_edit_model_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def capture_server(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    import uvicorn  # noqa: PLC0415
+    import tvpilot.web  # noqa: PLC0415
 
     started: dict[str, Any] = {}
 
-    def fake_run(application: Any, *, host: str, port: int, log_level: str) -> None:
-        started.update(app=application, host=host, port=port)
+    def fake_run(state: WebState, *, host: str, port: int) -> None:
+        application = create_app(state)
+        started.update(app=application, host=host, port=port, state=state)
         started["status"] = TestClient(application).get("/api/status")
 
-    monkeypatch.setattr(uvicorn, "run", fake_run)
+    monkeypatch.setattr(tvpilot.web, "run_server", fake_run)
     return started
 
 

@@ -41,6 +41,8 @@ def tile_color(index: int, label: str) -> RGB:
 def render(view: View) -> Image.Image:
     if not view.power_on:
         return Image.new("RGB", (WIDTH, HEIGHT), (0, 0, 0))
+    if view.error is not None:
+        return _error_screen(view.error)
     image = Image.new("RGB", (WIDTH, HEIGHT), BACKGROUND)
     draw = ImageDraw.Draw(image)
     if view.screen is Screen.HOME:
@@ -53,6 +55,22 @@ def render(view: View) -> Image.Image:
         _draw_search_bar(draw, view.typed_text)
     if view.muted:
         _draw_badge(draw, "Muted")
+    return image
+
+
+def _error_screen(message: str) -> Image.Image:
+    """A crash screen with corrupted blocks, like a decoder or GPU failure. Always the same."""
+    image = Image.new("RGB", (WIDTH, HEIGHT), (20, 30, 120))
+    draw = ImageDraw.Draw(image)
+    for n in range(48):  # a fixed pattern of "macroblocks"
+        x = (n * 211) % (WIDTH - 120)
+        y = (n * 137) % (HEIGHT - 80)
+        color = ((n * 67) % 256, (n * 29) % 256, (n * 151) % 256)
+        draw.rectangle((x, y, x + 64 + (n % 3) * 32, y + 32 + (n % 2) * 32), fill=color)
+    draw.rectangle((140, 250, WIDTH - 140, 470), fill=(10, 14, 60))
+    _centered_text(draw, (140, 260, WIDTH - 140, 340), "System error", 52, TEXT)
+    _centered_text(draw, (140, 350, WIDTH - 140, 400), message[:60], 26, MUTED)
+    _centered_text(draw, (140, 410, WIDTH - 140, 450), "Press Home to restart", 22, MUTED)
     return image
 
 

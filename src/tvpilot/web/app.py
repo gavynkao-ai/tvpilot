@@ -16,6 +16,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from types import FrameType
 from typing import Any, Literal
 
 import yaml
@@ -32,8 +33,9 @@ from tvpilot.devices.base import DeviceError, TVDevice, resolve_app
 from tvpilot.devices.keys import literal_keys
 from tvpilot.devices.simulator import SimulatedTV
 from tvpilot.generate import GenerationError, Style, generate_spec, spec_from_events
+from tvpilot.issues import WatchSettings
 from tvpilot.llm.base import LLMError, ManagedModel
-from tvpilot.llm.config import SETUP_HINT
+from tvpilot.llm.config import SETUP_HINT, ModelSettings, build_model, resolve_settings
 from tvpilot.record import Recorder
 from tvpilot.report import render_report
 from tvpilot.spec import (
@@ -49,8 +51,10 @@ from tvpilot.spec import (
 from tvpilot.spec.models import GoalStep
 from tvpilot.video.frames import FrameError, FrameSource, encode_jpeg
 from tvpilot.video.shared import LatestFrame
+from tvpilot.web.issues import Issues, add_issue_routes
 from tvpilot.web.jobs import Event, Job, JobBody, JobBusyError, JobManager
 from tvpilot.web.logs import LogRegistry, add_log_routes
+from tvpilot.web.settings import add_settings_routes
 
 STATIC_DIR = Path(__file__).parent / "static"
 STREAM_FPS = 8
@@ -59,6 +63,11 @@ THUMBNAIL_WIDTH = 320
 TOKEN_COOKIE = "tvpilot_token"
 SKIPPED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
 MAX_SPECS = 500
+# Live feeds wait for news in short slices, so a stopping server never waits long on a feed's
+# thread, and send a keep-alive comment when nothing happened for a while.
+WAIT_SLICE = 1.0
+KEEPALIVE = 15.0
+SHUTDOWN_TIMEOUT = 3  # seconds a stopping server waits for connections before closing them
 
 
 @dataclass
@@ -83,6 +92,17 @@ class WebState:
     logs: LogRegistry = field(default_factory=LogRegistry)
     log_dir: Path | None = None  # where log sessions opened in the browser are saved
     simulator: SimulatedTV | None = None  # with --device sim: offers its debug console
+    model_settings: ModelSettings | None = None  # entered in the web UI; wins over the rest
+    build_model: Callable[[ModelSettings], ManagedModel] = build_model
+    issues: Issues | None = None  # patterns, issues, and the watcher (``--data-dir``)
+    watch_settings: WatchSettings | None = None
+    closing: threading.Event = field(default_factory=threading.Event)  # the server is stopping
+
+    def make_model(self) -> ManagedModel | None:
+        """A new model from the web UI's settings, else from ``model_factory``."""
+        if self.model_settings is not None:
+            return self.build_model(self.model_settings)
+        return self.model_factory()
 
 
 class PressRequest(BaseModel):
@@ -122,6 +142,29 @@ class RecordStopRequest(BaseModel):
     name: str | None = Field(default=None, max_length=80)
 
 
+def run_server(state: WebState, *, host: str, port: int) -> None:
+    """Serve the web UI until Ctrl+C.
+
+    Live feeds (events, logs, the video stream) stay open as long as a page is open, so on
+    Ctrl+C they are told to end first; otherwise stopping would wait for every browser tab.
+    """
+    import uvicorn  # noqa: PLC0415 - only needed when serving
+
+    class Server(uvicorn.Server):
+        def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+            state.closing.set()
+            super().handle_exit(sig, frame)
+
+    config = uvicorn.Config(
+        create_app(state),
+        host=host,
+        port=port,
+        log_level="warning",
+        timeout_graceful_shutdown=SHUTDOWN_TIMEOUT,
+    )
+    Server(config).run()
+
+
 def create_app(state: WebState) -> FastAPI:
     app = FastAPI(title="TVPilot", version=__version__, docs_url="/api/docs", redoc_url=None)
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -143,6 +186,7 @@ def create_app(state: WebState) -> FastAPI:
             "has_screen": state.screen is not None,
             "job": job.to_dict() if job else None,
             "recording": state.recorder is not None,
+            "model_configured": resolve_settings(override=state.model_settings) is not None,
             "specs_dir": str(state.specs_dir),
         }
 
@@ -153,6 +197,8 @@ def create_app(state: WebState) -> FastAPI:
     _add_recording_routes(app, state)
     _add_chat_routes(app, state)
     add_log_routes(app, state)
+    add_settings_routes(app, state)
+    add_issue_routes(app, state)
     return app
 
 
@@ -170,7 +216,7 @@ def _add_screen_routes(app: FastAPI, state: WebState) -> None:
         async def frames() -> AsyncIterator[bytes]:
             sent = 0
             while not limit or sent < limit:
-                if await request.is_disconnected():
+                if state.closing.is_set() or await request.is_disconnected():
                     break
                 jpeg = await asyncio.to_thread(_frame_jpeg, state, live=True)
                 yield (
@@ -281,18 +327,21 @@ def _add_job_routes(app: FastAPI, state: WebState) -> None:
         async def feed() -> AsyncIterator[str]:
             nonlocal cursor
             yield "retry: 2000\n\n"
+            idle = 0.0
             while True:
                 batch = await asyncio.to_thread(
-                    state.jobs.events_since, cursor, timeout=15.0 if follow else 0.0
+                    state.jobs.events_since, cursor, timeout=WAIT_SLICE if follow else 0.0
                 )
                 for event in batch:
                     yield f"id: {event['id']}\ndata: {json.dumps(event)}\n\n"
                     cursor = event["id"] + 1
                 if not follow:
                     break
-                if not batch:
+                idle = 0.0 if batch else idle + WAIT_SLICE
+                if idle >= KEEPALIVE:
+                    idle = 0.0
                     yield ": keep-alive\n\n"
-                if await request.is_disconnected():
+                if state.closing.is_set() or await request.is_disconnected():
                     break
 
         return StreamingResponse(
@@ -333,7 +382,7 @@ def _add_recording_routes(app: FastAPI, state: WebState) -> None:
 
         def body_fn(job: Job, publish: Callable[[Event], None]) -> dict[str, Any]:
             publish({"type": "log", "message": f"Recorded {summary}."})
-            model = state.model_factory() if body.ai else None
+            model = state.make_model() if body.ai else None
             note = ""
             if model is not None:
                 publish({"type": "log", "message": f"Writing the spec with {model.name}…"})
@@ -380,7 +429,7 @@ def _add_chat_routes(app: FastAPI, state: WebState) -> None:
 
     @app.post("/api/chat")
     def chat(body: ChatRequest) -> dict[str, Any]:
-        model = state.model_factory()
+        model = state.make_model()
         if model is None:
             raise HTTPException(400, f"the assistant needs a model: {SETUP_HINT}")
         model.on_retry = _retry_logger(state.jobs.publish)
@@ -534,7 +583,7 @@ def _run_job(state: WebState, spec: TestSpec) -> JobBody:
         if spec.needs_vision:
             if state.screen is None:
                 return {"status": "error", "message": "AI steps need a screen source (--screen)"}
-            model = state.model_factory()
+            model = state.make_model()
             if model is None:
                 return {"status": "error", "message": f"this has AI steps: {SETUP_HINT}"}
             model.on_retry = _retry_logger(publish)

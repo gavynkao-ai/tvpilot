@@ -191,14 +191,14 @@ def test_page_has_language_switch(client: TestClient) -> None:
 
 
 def test_serve_opens_the_simulator_console(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import uvicorn  # noqa: PLC0415
+    import tvpilot.web  # noqa: PLC0415
 
     seen: dict[str, Any] = {}
 
-    def fake_run(application: Any, **_: Any) -> None:
-        seen["logs"] = TestClient(application).get("/api/logs").json()
+    def fake_run(state: WebState, **_: Any) -> None:
+        seen["logs"] = TestClient(create_app(state)).get("/api/logs").json()
 
-    monkeypatch.setattr(uvicorn, "run", fake_run)
+    monkeypatch.setattr(tvpilot.web, "run_server", fake_run)
     args = ["serve", "-d", "sim", "--specs", str(tmp_path), "--no-open"]
     result = runner.invoke(app, [*args, "--log-dir", str(tmp_path / "logs")])
     assert result.exit_code == 0, result.output
@@ -239,3 +239,32 @@ def test_logs_command_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "no serial ports found" in runner.invoke(app, ["logs", "--ports"]).output
     monkeypatch.setattr(cli, "list_serial_ports", lambda: [SerialPort("COM3", "USB Serial")])
     assert runner.invoke(app, ["logs", "--ports"]).output == "COM3  USB Serial\n"
+
+
+# --- stopping the server -----------------------------------------------------------------------
+
+
+def test_feeds_end_when_the_server_stops(client: TestClient, state: WebState) -> None:
+    session_id = client.post("/api/logs", json={"source": "sim"}).json()["id"]
+    state.closing.set()  # following feeds would otherwise never end
+    assert client.get("/api/events").status_code == 200
+    assert client.get(f"/api/logs/{session_id}/stream").status_code == 200
+
+
+def test_ctrl_c_tells_feeds_to_end(state: WebState, monkeypatch: pytest.MonkeyPatch) -> None:
+    import signal  # noqa: PLC0415
+
+    import uvicorn  # noqa: PLC0415
+
+    from tvpilot.web import run_server  # noqa: PLC0415
+
+    seen: dict[str, Any] = {}
+
+    def fake_run(self: uvicorn.Server, sockets: Any = None) -> None:
+        seen["config"] = self.config
+        self.handle_exit(signal.SIGINT, None)
+
+    monkeypatch.setattr(uvicorn.Server, "run", fake_run)
+    run_server(state, host="127.0.0.1", port=9)
+    assert state.closing.is_set()
+    assert seen["config"].timeout_graceful_shutdown == 3

@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 
 SIM_SOURCE = "sim"
 REPLAY_LINES = 2000  # lines a newly opened view starts with
+WAIT_SLICE = 1.0  # see tvpilot.web.app
+KEEPALIVE = 15.0
 CONNECT_WAIT = 0.5  # seconds to wait so a quick failure is reported in the reply
 
 
@@ -165,35 +167,48 @@ def add_log_routes(app: FastAPI, state: "WebState") -> None:
         else:
             cursor = max(session.first_id, session.next_id - REPLAY_LINES)
 
-        async def feed() -> AsyncIterator[str]:
-            nonlocal cursor
-            yield "retry: 2000\n\n"
-            status = None
-            while True:
-                lines = await asyncio.to_thread(
-                    session.lines_since, cursor, timeout=15.0 if follow else 0.0
-                )
-                if lines or session.status != status:
-                    status = session.status
-                    message = {
-                        "lines": [line.to_dict() for line in lines],
-                        "status": status.value,
-                        "error": session.error,
-                    }
-                    if lines:
-                        cursor = lines[-1].id + 1
-                    yield f"id: {cursor - 1}\ndata: {json.dumps(message)}\n\n"
-                else:
-                    yield ": keep-alive\n\n"
-                closed = status is SessionStatus.CLOSED and not lines
-                if closed or not follow or await request.is_disconnected():
-                    break
-
         return StreamingResponse(
-            feed(),
+            _feed(request, session, cursor, follow=follow, closing=state.closing),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+
+async def _feed(
+    request: Request,
+    session: LogSession,
+    cursor: int,
+    *,
+    follow: bool,
+    closing: threading.Event,
+) -> AsyncIterator[str]:
+    """Server-Sent Events with the session's new lines and status changes."""
+    yield "retry: 2000\n\n"
+    status = None
+    idle = 0.0
+    while True:
+        lines = await asyncio.to_thread(
+            session.lines_since, cursor, timeout=WAIT_SLICE if follow else 0.0
+        )
+        if lines or session.status != status:
+            status = session.status
+            message = {
+                "lines": [line.to_dict() for line in lines],
+                "status": status.value,
+                "error": session.error,
+            }
+            if lines:
+                cursor = lines[-1].id + 1
+            yield f"id: {cursor - 1}\ndata: {json.dumps(message)}\n\n"
+            idle = 0.0
+        else:
+            idle += WAIT_SLICE
+            if idle >= KEEPALIVE:
+                idle = 0.0
+                yield ": keep-alive\n\n"
+        closed = status is SessionStatus.CLOSED and not lines
+        if closed or not follow or closing.is_set() or await request.is_disconnected():
+            break
 
 
 def _transport(state: "WebState", body: OpenLogRequest) -> Transport:

@@ -29,6 +29,16 @@ from tvpilot.generate import (
     generate_spec,
     spec_from_events,
 )
+from tvpilot.issues import (
+    FeatureError,
+    Issue,
+    IssueStore,
+    IssueWatcher,
+    PatternError,
+    PatternStore,
+    WatchSettings,
+    default_data_dir,
+)
 from tvpilot.llm import LLMError
 from tvpilot.llm.config import SETUP_HINT, load_model
 from tvpilot.llm.openai_compat import OpenAICompatModel
@@ -101,6 +111,15 @@ LogOption = Annotated[
         help="Debug log to follow (repeatable): serial:/dev/ttyUSB0[?baud=N], "
         "telnet://HOST[:PORT], ssh://[USER@]HOST[:PORT][?cmd=COMMAND], "
         f"or '{SIM}' for the simulator's console. SSH passwords: TVPILOT_SSH_PASSWORD.",
+    ),
+]
+DataDirOption = Annotated[
+    Path | None,
+    typer.Option(
+        "--data-dir",
+        envvar="TVPILOT_DATA_DIR",
+        help="Where patterns and issues are kept (default: your user data folder).",
+        show_default=False,
     ),
 ]
 ReportOption = Annotated[
@@ -540,12 +559,17 @@ def serve(
         Path | None,
         typer.Option(help="Also save every log session to a file in this directory."),
     ] = None,
+    data_dir: DataDirOption = None,
+    watch: Annotated[
+        bool, typer.Option("--watch", help="Start watching for issues right away.")
+    ] = False,
 ) -> None:
     """Open the web UI: live screen, remote, runs, goals, and recording."""
-    import uvicorn  # noqa: PLC0415 - only needed for this command
+    from fastapi import HTTPException  # noqa: PLC0415
 
     from tvpilot.video.shared import LatestFrame  # noqa: PLC0415
-    from tvpilot.web import WebState, create_app  # noqa: PLC0415
+    from tvpilot.web import WebState, run_server  # noqa: PLC0415
+    from tvpilot.web.issues import Issues, start_watching  # noqa: PLC0415
     from tvpilot.web.logs import log_file_for  # noqa: PLC0415
 
     token = None if host in LOOPBACK_HOSTS else secrets.token_urlsafe(16)
@@ -564,7 +588,9 @@ def serve(
                 token=token,
                 log_dir=log_dir.resolve() if log_dir else None,
                 simulator=session.tv,
+                issues=Issues(data_dir or default_data_dir()),
             )
+            stack.callback(state.issues.close)  # type: ignore[union-attr]
             for source in log or ():
                 name = SimulatorConsole.label if source == SIM else source
                 log_file = log_file_for(state.log_dir, name)
@@ -580,7 +606,13 @@ def serve(
             if open_browser:
                 threading.Timer(1.0, webbrowser.open, [url]).start()
             stack.callback(state.logs.close_all)
-            uvicorn.run(create_app(state), host=host, port=port, log_level="warning")
+            if watch:
+                try:
+                    start_watching(state)
+                    typer.echo("Watching the screen for issues.")
+                except HTTPException as e:
+                    typer.secho(f"Not watching: {e.detail}", fg=typer.colors.YELLOW)
+            run_server(state, host=host, port=port)
     except FrameError as e:
         raise _fail(str(e)) from e
 
@@ -649,6 +681,129 @@ def logs(
                             file.flush()
         except KeyboardInterrupt:
             pass
+
+
+def _print_issue(issue: Issue) -> None:
+    typer.secho(
+        f"ISSUE #{issue.number}: {issue.pattern_name} (score {issue.score:.2f}, "
+        f"{issue.log_lines} log lines)",
+        fg=typer.colors.RED,
+        bold=True,
+    )
+
+
+@app.command()
+def watch(
+    device: DeviceOption,
+    screen: ScreenOption = None,
+    log: LogOption = None,
+    data_dir: DataDirOption = None,
+    interval: Annotated[float, typer.Option(min=0.1, help="Seconds between checks.")] = 0.5,
+    cooldown: Annotated[
+        float, typer.Option(min=0, help="Seconds before the same pattern can raise again.")
+    ] = 60.0,
+    duration: Annotated[
+        float | None, typer.Option(min=0, help="Stop after this many seconds.")
+    ] = None,
+) -> None:
+    """Watch the screen for known-bad screens and save each sighting as an issue."""
+    root = data_dir or default_data_dir()
+    try:
+        patterns = PatternStore(root / "patterns")
+    except FeatureError as e:
+        raise _fail(str(e), EXIT_USAGE) from e
+    if not patterns.all():
+        raise _fail("no patterns yet: add one with tvpilot patterns add VIDEO", EXIT_USAGE)
+    issues = IssueStore(root / "issues")
+    try:
+        with _open_session(device, screen, log or ()) as session:
+            if session.screen is None:
+                raise _fail("watching needs a screen: use --device sim or --screen", EXIT_USAGE)
+            watcher = IssueWatcher(
+                session.screen,
+                patterns,
+                issues,
+                logs=lambda: session.logs,
+                device=device,
+                on_issue=_print_issue,
+                settings=WatchSettings(interval=interval, cooldown=cooldown),
+            )
+            names = ", ".join(pattern.name for pattern in patterns.all())
+            typer.echo(f"Watching for: {names}  (Ctrl+C to stop)")
+            typer.echo(f"Issues are saved in {issues.root}")
+            deadline = None if duration is None else time.monotonic() + duration
+            try:
+                while deadline is None or time.monotonic() < deadline:
+                    started = time.monotonic()
+                    watcher.check(session.screen.capture())
+                    time.sleep(max(0.0, interval - (time.monotonic() - started)))
+            except KeyboardInterrupt:
+                pass
+    except (FrameError, FeatureError) as e:
+        raise _fail(str(e)) from e
+
+
+patterns_app = typer.Typer(
+    help="Known-bad screens (from videos or images) that watching looks for.",
+    no_args_is_help=True,
+)
+app.add_typer(patterns_app, name="patterns")
+
+
+def _pattern_store(data_dir: Path | None) -> PatternStore:
+    try:
+        return PatternStore((data_dir or default_data_dir()) / "patterns")
+    except FeatureError as e:
+        raise _fail(str(e), EXIT_USAGE) from e
+
+
+@patterns_app.command("list")
+def patterns_list(data_dir: DataDirOption = None) -> None:
+    """List the patterns."""
+    found = _pattern_store(data_dir).all()
+    if not found:
+        typer.echo("No patterns yet: add one with tvpilot patterns add VIDEO")
+    for pattern in found:
+        state = "" if pattern.enabled else "  (off)"
+        typer.echo(
+            f"{pattern.id}  {pattern.name}  {len(pattern.frames)} frames, "
+            f"threshold {pattern.threshold:.2f}{state}"
+        )
+
+
+@patterns_app.command("add")
+def patterns_add(
+    file: Annotated[Path, typer.Argument(help="A video or an image of the bad screen.")],
+    name: Annotated[str, typer.Option("--name", "-n", help="What the problem is called.")],
+    threshold: Annotated[
+        float, typer.Option(min=0.5, max=1.0, help="Similarity (0.5-1) that counts as a match.")
+    ] = 0.9,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Add a pattern from a video (its distinct frames) or an image."""
+    if not file.is_file():
+        raise _fail(f"no such file: {file}", EXIT_USAGE)
+    store = _pattern_store(data_dir)
+    try:
+        pattern = store.add_file(name, file)
+    except (PatternError, FeatureError) as e:
+        raise _fail(str(e)) from e
+    if threshold != pattern.threshold:
+        pattern = store.update(pattern.id, threshold=threshold)
+    typer.echo(f"Added {pattern.id}  {pattern.name}: {len(pattern.frames)} frames")
+
+
+@patterns_app.command("remove")
+def patterns_remove(
+    pattern_id: Annotated[str, typer.Argument(help="The id shown by tvpilot patterns list.")],
+    data_dir: DataDirOption = None,
+) -> None:
+    """Delete a pattern."""
+    try:
+        _pattern_store(data_dir).delete(pattern_id)
+    except PatternError as e:
+        raise _fail(str(e)) from e
+    typer.echo(f"Removed {pattern_id}")
 
 
 @app.command()

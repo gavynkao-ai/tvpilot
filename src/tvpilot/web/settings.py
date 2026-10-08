@@ -1,0 +1,130 @@
+"""Model settings in the web UI: choose a provider, enter an API key, and test it.
+
+The key stays on the server: no response ever contains it, only its last few characters.
+"""
+
+import io
+from dataclasses import asdict
+from typing import TYPE_CHECKING, Any
+
+from fastapi import FastAPI, HTTPException
+from PIL import Image
+from pydantic import BaseModel, Field
+
+from tvpilot.llm.base import LLMError
+from tvpilot.llm.config import (
+    PROVIDERS,
+    ModelSettings,
+    config_path,
+    forget_saved,
+    resolve_settings,
+    save_settings,
+)
+
+if TYPE_CHECKING:
+    from tvpilot.web.app import WebState
+
+TEST_COLOR = "red"
+TEST_PROMPT = "What color is the square in this image? Answer with one word."
+
+
+class ModelSettingsRequest(BaseModel):
+    provider: str = Field(default="custom", max_length=40)
+    base_url: str = Field(min_length=1, max_length=500)
+    model: str = Field(min_length=1, max_length=200)
+    api_key: str | None = Field(default=None, max_length=1000)  # empty: keep the current key
+    remember: bool = False
+
+
+def add_settings_routes(app: FastAPI, state: "WebState") -> None:
+    @app.get("/api/settings/model")
+    def get_model_settings() -> dict[str, Any]:
+        return describe(state)
+
+    @app.put("/api/settings/model")
+    def put_model_settings(body: ModelSettingsRequest) -> dict[str, Any]:
+        settings = _settings_from(body, state)
+        state.model_settings = settings
+        if body.remember:
+            try:
+                save_settings(settings)
+            except OSError as e:
+                raise HTTPException(500, f"cannot save the settings: {e.strerror}") from e
+        return describe(state)
+
+    @app.delete("/api/settings/model")
+    def delete_model_settings() -> dict[str, Any]:
+        """Stop using the settings entered here, and forget the saved ones."""
+        state.model_settings = None
+        forget_saved()
+        return describe(state)
+
+    @app.post("/api/settings/model/test")
+    def test_model(body: ModelSettingsRequest) -> dict[str, Any]:
+        """Send one small image to the model, to check the key, the model, and image support."""
+        settings = _settings_from(body, state)
+        model = state.build_model(settings)
+        try:
+            reply = model.complete("You are a helpful assistant.", TEST_PROMPT, [_test_image()])
+        except LLMError as e:
+            return {"ok": False, "message": str(e)}
+        finally:
+            model.close()
+        text = reply.text.strip()
+        return {
+            "ok": True,
+            "sees_images": TEST_COLOR in text.lower(),
+            "reply": text[:200],
+            "model": settings.model,
+        }
+
+
+def describe(state: "WebState") -> dict[str, Any]:
+    """The active settings without the key, plus the providers to choose from."""
+    resolved = resolve_settings(override=state.model_settings)
+    info: dict[str, Any] = {
+        "configured": resolved is not None,
+        "source": None,
+        "saved": config_path().is_file(),
+        "saved_path": str(config_path()),
+        "providers": [asdict(provider) for provider in PROVIDERS],
+    }
+    if resolved is not None:
+        settings, source = resolved
+        info.update(
+            source=source,
+            provider=settings.provider,
+            base_url=settings.base_url,
+            model=settings.model,
+            key_hint=settings.key_hint,
+            has_key=bool(settings.api_key),
+        )
+    return info
+
+
+def _settings_from(body: ModelSettingsRequest, state: "WebState") -> ModelSettings:
+    base_url = body.base_url.strip()
+    if not base_url.startswith(("http://", "https://")):
+        raise HTTPException(400, "the base URL must start with http:// or https://")
+    provider = next((p for p in PROVIDERS if p.id == body.provider), None)
+    api_key = (body.api_key or "").strip()
+    if not api_key:  # keep the key in use, as long as it is for the same endpoint
+        current = resolve_settings(override=state.model_settings)
+        if current is not None and current[0].base_url == base_url:
+            api_key = current[0].api_key
+    if not api_key and (provider is None or provider.needs_key):
+        raise HTTPException(400, "enter the API key")
+    return ModelSettings(
+        base_url=base_url,
+        model=body.model.strip(),
+        api_key=api_key,
+        provider=provider.id if provider else "custom",
+    )
+
+
+def _test_image() -> bytes:
+    image = Image.new("RGB", (64, 64), "white")
+    image.paste(TEST_COLOR, (12, 12, 52, 52))
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=90)
+    return buffer.getvalue()

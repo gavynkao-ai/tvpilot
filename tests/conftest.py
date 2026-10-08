@@ -18,11 +18,15 @@ _ENV_VARS = (
 
 
 @pytest.fixture(autouse=True)
-def _isolated_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Never read a developer's .env or API keys during tests."""
+def _isolated_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Never read a developer's .env, API keys, or saved model settings during tests."""
     monkeypatch.setattr(cli, "_load_env", lambda: None)
     for name in _ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TVPILOT_CONFIG_DIR", str(tmp_path_factory.mktemp("config")))
+    monkeypatch.setenv("TVPILOT_DATA_DIR", str(tmp_path_factory.mktemp("data")))
 
 
 @pytest.fixture

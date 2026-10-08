@@ -20,6 +20,9 @@
       <div class="device" id="device" title="Device"></div>
       <div class="status">
         <span id="status-pill" class="pill">Connecting…</span>
+        <button id="model-button" class="btn small model-button" type="button" aria-haspopup="dialog">
+          <span id="model-dot" class="dot" aria-hidden="true"></span><span>Model</span>
+        </button>
         <button id="lang" class="btn small" type="button" aria-label="Language" lang="zh-TW">中文</button>
         <button id="stop" class="btn danger small" hidden>Stop</button>
       </div>
@@ -103,6 +106,7 @@
           <button role="tab" id="tab-goal" aria-controls="panel-goal" aria-selected="false">Goal</button>
           <button role="tab" id="tab-record" aria-controls="panel-record" aria-selected="false">Record</button>
           <button role="tab" id="tab-logs" aria-controls="panel-logs" aria-selected="false">Logs</button>
+          <button role="tab" id="tab-issues" aria-controls="panel-issues" aria-selected="false">Issues</button>
         </div>
 
         <div class="tabpanel chat" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat">
@@ -240,6 +244,35 @@
           </form>
         </div>
 
+        <div class="tabpanel issues" id="panel-issues" role="tabpanel" aria-labelledby="tab-issues" hidden>
+          <div class="watch-bar">
+            <span id="watch-state" class="pill">Not watching</span>
+            <button id="watch-toggle" class="btn primary small" type="button">Start watching</button>
+          </div>
+          <p id="watch-error" class="watch-error" hidden></p>
+
+          <h3 class="section-title">Patterns</h3>
+          <p class="muted small">
+            Upload a video or image of a problem (a crash screen, a corrupted picture, a black
+            screen). While watching, TVPilot compares the TV with it and saves an issue with the
+            screenshot and the debug log whenever a similar screen appears.
+          </p>
+          <form id="pattern-form" class="pattern-form">
+            <label for="pattern-name" class="sr-only">Problem name</label>
+            <input id="pattern-name" type="text" placeholder="Problem name, e.g. Decoder crash" autocomplete="off" />
+            <label for="pattern-file" class="sr-only">Video or image</label>
+            <input id="pattern-file" type="file" accept="video/*,image/*" />
+            <div class="actions">
+              <button id="pattern-from-screen" class="btn" type="button">Use current screen</button>
+              <button id="pattern-upload" class="btn primary" type="submit">Upload</button>
+            </div>
+          </form>
+          <ul id="pattern-list" class="pattern-list"></ul>
+
+          <h3 class="section-title">Issues</h3>
+          <ul id="issue-list" class="issue-list"></ul>
+        </div>
+
         <div class="activity">
           <div class="activity-head">
             <h2>Activity</h2>
@@ -251,6 +284,41 @@
         </div>
       </section>
     </main>
+
+    <dialog id="model-dialog" class="dialog" aria-labelledby="model-title">
+      <form id="model-form" method="dialog">
+        <h2 id="model-title">Model settings</h2>
+        <p class="muted small">
+          One vision model (it reads screenshots) does everything: goals, screen checks, writing
+          specs from recordings, and chat.
+        </p>
+        <p id="model-current" class="model-current"></p>
+        <div class="field-grid">
+          <label for="model-provider">Provider</label>
+          <select id="model-provider"></select>
+          <label for="model-base-url">Base URL</label>
+          <input id="model-base-url" type="text" placeholder="https://…/v1" autocomplete="off" spellcheck="false" />
+          <label for="model-name">Model</label>
+          <input id="model-name" type="text" autocomplete="off" spellcheck="false" />
+          <label for="model-key">API key</label>
+          <input id="model-key" type="password" autocomplete="off" spellcheck="false" />
+        </div>
+        <label class="inline"><input id="model-remember" type="checkbox" /> Remember on this computer</label>
+        <p class="muted small">
+          The key stays on this computer: the page never receives it back. "Remember" saves it in
+          your user folder (<code id="model-path"></code>), outside the project, so it cannot be
+          committed by accident.
+        </p>
+        <p id="model-result" class="model-result" role="status"></p>
+        <div class="actions">
+          <button id="model-forget" class="btn danger" type="button">Forget</button>
+          <span class="spacer"></span>
+          <button id="model-test" class="btn" type="button">Test</button>
+          <button id="model-close" class="btn" type="button">Close</button>
+          <button id="model-save" class="btn primary" type="submit">Save</button>
+        </div>
+      </form>
+    </dialog>
 
     <div id="toast" class="toast" role="alert" hidden></div>
     <script type="module" src="/static/app.js"></script>

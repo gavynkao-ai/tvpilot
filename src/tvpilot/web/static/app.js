@@ -380,6 +380,12 @@ function handle(event) {
         feed().replaceChildren(el("li", { class: "log", text: t("Recording to {path}. Use the remote or your keyboard.", { path: event.path }) }));
       }
       break;
+    case "issue":
+      notifyIssue(event.issue);
+      break;
+    case "watch":
+      loadWatch().catch(() => {});
+      break;
     case "job_finished":
       state.busy = false;
       addResult(event);
@@ -501,6 +507,7 @@ async function sendChat(message) {
   } catch (error) {
     typing.remove();
     addMessage("error", error.message);
+    if (error.message.includes("Model settings")) openModelSettings();
   } finally {
     $("#chat-send").disabled = false;
   }
@@ -763,6 +770,379 @@ function setUpLogs() {
   });
 }
 
+// --- issues ------------------------------------------------------------------------------------
+
+const watch = { running: false, patterns: [], issues: [], scores: {}, poll: null, available: true };
+
+function formatDate(seconds) {
+  return new Date(seconds * 1000).toLocaleString(language());
+}
+
+function renderWatch() {
+  const pill = $("#watch-state");
+  pill.className = `pill${watch.running ? " watching" : ""}`;
+  pill.textContent = watch.running ? t("Watching") : t("Not watching");
+  const toggle = $("#watch-toggle");
+  toggle.textContent = watch.running ? t("Stop watching") : t("Start watching");
+  toggle.className = `btn small ${watch.running ? "danger" : "primary"}`;
+  const open = watch.issues.filter((issue) => issue.status === "open").length;
+  $("#tab-issues").textContent = open ? t("Issues ({count})", { count: open }) : t("Issues");
+}
+
+function renderPatterns() {
+  const list = $("#pattern-list");
+  list.replaceChildren();
+  for (const pattern of watch.patterns) {
+    const score = watch.scores[pattern.id];
+    const enabled = el("input", { type: "checkbox", title: t("Watch for this pattern") });
+    enabled.checked = pattern.enabled;
+    enabled.addEventListener("change", () => changePattern(pattern.id, { enabled: enabled.checked }));
+    const threshold = el("input", { type: "number", min: "0.5", max: "1", step: "0.01", value: pattern.threshold.toFixed(2) });
+    threshold.addEventListener("change", () => changePattern(pattern.id, { threshold: Number(threshold.value) }));
+    const remove = el("button", { class: "btn small danger", type: "button", text: t("Delete") });
+    remove.addEventListener("click", async () => {
+      if (!window.confirm(t("Delete the pattern {name}?", { name: pattern.name }))) return;
+      await api(`/api/patterns/${pattern.id}`, { method: "DELETE" }).catch((e) => toast(e.message));
+      await loadPatterns();
+    });
+    const frames = el("div", { class: "frames" });
+    for (const frame of pattern.frames) {
+      const drop = el("button", { type: "button", title: t("Remove this frame"), "aria-label": t("Remove this frame"), text: "×" });
+      drop.addEventListener("click", async () => {
+        await api(`/api/patterns/${pattern.id}/frames/${frame}`, { method: "DELETE" }).catch((e) => toast(e.message));
+        await loadPatterns();
+      });
+      frames.append(el("div", { class: "frame" }, el("img", { src: `/api/patterns/${pattern.id}/frames/${frame}`, alt: pattern.name, loading: "lazy" }), pattern.frames.length > 1 ? drop : null));
+    }
+    list.append(
+      el(
+        "li",
+        { class: `pattern${pattern.enabled ? "" : " off"}` },
+        el(
+          "div",
+          { class: "pattern-head" },
+          enabled,
+          el("span", { class: "name", text: pattern.name }),
+          score == null ? null : el("span", { class: `score${score >= pattern.threshold ? " hit" : ""}`, title: t("Similarity to the current screen"), text: score.toFixed(2) }),
+          el("label", { class: "threshold" }, t("Threshold"), threshold),
+          remove,
+        ),
+        el("div", { class: "meta", text: t("{count} frames from {source}", { count: pattern.frames.length, source: pattern.source || "?" }) }),
+        frames,
+      ),
+    );
+  }
+}
+
+async function changePattern(id, change) {
+  try {
+    await api(`/api/patterns/${id}`, { method: "PATCH", body: JSON.stringify(change) });
+  } catch (error) {
+    toast(error.message);
+  }
+  await loadPatterns();
+}
+
+function issueDetail(issue) {
+  const log = el("pre", { text: t("Loading…") });
+  fetch(`/api/issues/${issue.id}/log.txt`)
+    .then((response) => (response.ok ? response.text() : ""))
+    .then((text) => (log.textContent = text || t("No debug log was open.")));
+  return el(
+    "div",
+    { class: "issue-detail" },
+    el(
+      "div",
+      { class: "compare" },
+      el("figure", {}, el("img", { src: `/api/issues/${issue.id}/screen.jpg`, alt: t("Screen") }), el("figcaption", { text: t("Screen") })),
+      el("figure", {}, el("img", { src: `/api/issues/${issue.id}/sample.jpg`, alt: t("Matched sample") }), el("figcaption", { text: t("Matched sample") })),
+    ),
+    log,
+  );
+}
+
+function renderIssues() {
+  const list = $("#issue-list");
+  list.replaceChildren();
+  if (!watch.issues.length) {
+    list.append(el("li", { class: "muted", text: t("No issues yet.") }));
+    return;
+  }
+  for (const issue of watch.issues) {
+    const item = el("li", { class: `issue ${issue.status}`, id: `issue-${issue.id}` });
+    const thumb = el("img", { src: `/api/issues/${issue.id}/screen.jpg`, alt: t("Screen"), loading: "lazy" });
+    const details = el("button", { class: "btn small", type: "button", text: t("Details") });
+    const toggle = () => {
+      const open = item.querySelector(".issue-detail");
+      if (open) open.remove();
+      else item.append(issueDetail(issue));
+    };
+    details.addEventListener("click", toggle);
+    thumb.addEventListener("click", toggle);
+    const status = el("button", { class: "btn small", type: "button", text: issue.status === "open" ? t("Close issue") : t("Reopen") });
+    status.addEventListener("click", async () => {
+      const next = issue.status === "open" ? "closed" : "open";
+      await api(`/api/issues/${issue.id}`, { method: "PATCH", body: JSON.stringify({ status: next }) }).catch((e) => toast(e.message));
+      await loadIssues();
+    });
+    const remove = el("button", { class: "btn small danger", type: "button", text: t("Delete") });
+    remove.addEventListener("click", async () => {
+      if (!window.confirm(t("Delete issue #{number}?", { number: issue.number }))) return;
+      await api(`/api/issues/${issue.id}`, { method: "DELETE" }).catch((e) => toast(e.message));
+      await loadIssues();
+    });
+    item.append(
+      thumb,
+      el(
+        "div",
+        {},
+        el(
+          "div",
+          { class: "issue-head" },
+          el("span", { class: "name", text: `#${issue.number} ${issue.pattern_name}` }),
+          el("span", { class: `status-chip ${issue.status}`, text: t(issue.status) }),
+        ),
+        el("div", { class: "meta", text: t("{time} · similarity {score} · {lines} log lines", { time: formatDate(issue.created), score: issue.score.toFixed(2), lines: issue.log_lines }) }),
+        el("div", { class: "buttons" }, details, status, remove),
+      ),
+    );
+    list.append(item);
+  }
+}
+
+async function loadPatterns() {
+  watch.patterns = await api("/api/patterns");
+  renderPatterns();
+}
+
+async function loadIssues() {
+  watch.issues = await api("/api/issues");
+  renderIssues();
+  renderWatch();
+}
+
+async function loadWatch() {
+  const status = await api("/api/watch");
+  watch.running = status.running;
+  watch.scores = status.scores;
+  $("#watch-error").hidden = !status.error;
+  $("#watch-error").textContent = status.error;
+  renderWatch();
+  renderPatterns();
+  setPolling(watch.running);
+}
+
+function setPolling(on) {
+  if (on && !watch.poll) watch.poll = setInterval(() => loadWatch().catch(() => {}), 1000);
+  if (!on && watch.poll) {
+    clearInterval(watch.poll);
+    watch.poll = null;
+  }
+}
+
+function notifyIssue(issue) {
+  loadIssues().catch(() => {});
+  if (Date.now() / 1000 - issue.created > 30) return; // replayed after a reload: already announced
+  const title = t("Issue #{number}: {name}", { number: issue.number, name: issue.pattern_name });
+  toast(title);
+  feed().append(el("li", { class: "log issue-alert", text: title }));
+  if ("Notification" in window && Notification.permission === "granted") {
+    const note = new Notification(title, { body: t("A known problem appeared on the TV. Open TVPilot to see it."), tag: `issue-${issue.id}`, icon: `/api/issues/${issue.id}/screen.jpg` });
+    note.onclick = () => {
+      window.focus();
+      selectTab($("#tab-issues"));
+    };
+  }
+}
+
+function setUpIssues() {
+  $("#watch-toggle").addEventListener("click", async () => {
+    if (!watch.running && "Notification" in window && Notification.permission === "default") {
+      Notification.requestPermission().catch(() => {});
+    }
+    try {
+      await post(watch.running ? "/api/watch/stop" : "/api/watch/start");
+      await loadWatch();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  $("#pattern-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const file = $("#pattern-file").files[0];
+    const name = $("#pattern-name").value.trim();
+    if (!name) return toast(t("Name the problem first."));
+    if (!file) return toast(t("Choose a video or an image."));
+    const button = $("#pattern-upload");
+    button.disabled = true;
+    button.textContent = t("Analyzing…");
+    try {
+      const query = new URLSearchParams({ name, filename: file.name });
+      const response = await fetch(`/api/patterns?${query}`, { method: "POST", body: file, headers: { "Content-Type": "application/octet-stream" } });
+      if (!response.ok) throw new Error((await response.json()).detail ?? response.statusText);
+      const pattern = await response.json();
+      toast(t("Added {name}: {count} frames", { name: pattern.name, count: pattern.frames.length }));
+      $("#pattern-form").reset();
+      await loadPatterns();
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      button.disabled = false;
+      button.textContent = t("Upload");
+    }
+  });
+  $("#pattern-from-screen").addEventListener("click", async () => {
+    const name = $("#pattern-name").value.trim();
+    if (!name) return toast(t("Name the problem first."));
+    try {
+      await post("/api/patterns/from-screen", { name });
+      $("#pattern-name").value = "";
+      await loadPatterns();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+}
+
+async function loadIssuesTab() {
+  try {
+    await Promise.all([loadPatterns(), loadIssues(), loadWatch()]);
+  } catch {
+    watch.available = false;
+    $("#tab-issues").hidden = true; // issue detection is off on this server
+  }
+}
+
+// --- model settings ----------------------------------------------------------------------------
+
+const MODEL_EXAMPLES = { gemini: "", openai: "gpt-4o", openrouter: "google/gemini-2.5-flash", ollama: "qwen2.5vl", custom: "" };
+const SOURCES = {
+  web: "set on this page",
+  environment: "from environment variables or .env",
+  saved: "saved on this computer",
+};
+
+const models = { info: null };
+
+const provider = (id) => models.info?.providers.find((p) => p.id === id);
+
+async function loadModelSettings() {
+  models.info = await api("/api/settings/model");
+  $("#model-dot").classList.toggle("ok", models.info.configured);
+  $("#model-button").title = models.info.configured
+    ? t("Model: {model}", { model: models.info.model })
+    : t("No model set up yet.");
+  return models.info;
+}
+
+function describeModel(info) {
+  if (!info.configured) return t("No model set up yet.");
+  let text = t("In use: {model} ({source})", { model: info.model, source: t(SOURCES[info.source]) });
+  if (info.source === "environment") text += ` ${t("Environment variables (.env) take precedence when TVPilot starts.")}`;
+  return text;
+}
+
+function updateKeyField() {
+  const chosen = provider($("#model-provider").value);
+  const key = $("#model-key");
+  const keep = models.info.has_key && models.info.base_url === $("#model-base-url").value.trim();
+  if (chosen && !chosen.needs_key) key.placeholder = t("Not needed");
+  else if (keep) key.placeholder = t("Set ({hint}). Leave empty to keep it.", { hint: models.info.key_hint || "…" });
+  else key.placeholder = t("Paste your API key");
+  const example = MODEL_EXAMPLES[$("#model-provider").value];
+  $("#model-name").placeholder = example ? t("e.g. {example}", { example }) : "";
+}
+
+function chooseProvider(id) {
+  const chosen = provider(id);
+  if (!chosen) return;
+  if (chosen.base_url) $("#model-base-url").value = chosen.base_url;
+  $("#model-name").value = chosen.model;
+  updateKeyField();
+}
+
+function fillModelForm(info) {
+  const select = $("#model-provider");
+  select.replaceChildren(...info.providers.map((p) => el("option", { value: p.id, text: t(p.label) })));
+  select.value = info.provider ?? "gemini";
+  const chosen = provider(select.value);
+  $("#model-base-url").value = info.base_url ?? chosen?.base_url ?? "";
+  $("#model-name").value = info.model ?? chosen?.model ?? "";
+  $("#model-key").value = "";
+  $("#model-remember").checked = info.saved;
+  $("#model-path").textContent = info.saved_path;
+  $("#model-current").textContent = describeModel(info);
+  $("#model-forget").hidden = !(info.saved || info.source === "web");
+  showModelResult("", "");
+  updateKeyField();
+}
+
+function showModelResult(kind, text) {
+  const result = $("#model-result");
+  result.className = `model-result ${kind}`;
+  result.textContent = text;
+}
+
+function modelFormBody() {
+  return {
+    provider: $("#model-provider").value,
+    base_url: $("#model-base-url").value.trim(),
+    model: $("#model-name").value.trim(),
+    api_key: $("#model-key").value.trim() || null,
+    remember: $("#model-remember").checked,
+  };
+}
+
+async function openModelSettings() {
+  try {
+    fillModelForm(await loadModelSettings());
+    $("#model-dialog").showModal();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+function setUpModelSettings() {
+  $("#model-button").addEventListener("click", openModelSettings);
+  $("#model-close").addEventListener("click", () => $("#model-dialog").close());
+  $("#model-provider").addEventListener("change", (event) => chooseProvider(event.target.value));
+  $("#model-base-url").addEventListener("input", updateKeyField);
+  $("#model-test").addEventListener("click", async () => {
+    showModelResult("", t("Testing…"));
+    $("#model-test").disabled = true;
+    try {
+      const result = await post("/api/settings/model/test", modelFormBody());
+      if (!result.ok) showModelResult("error", t("Test failed: {message}", { message: result.message }));
+      else if (result.sees_images) showModelResult("ok", t("It works: {model} saw the red square in the test image.", { model: result.model }));
+      else showModelResult("warn", t('{model} answered "{reply}" but may not read images. Choose a vision model.', { model: result.model, reply: result.reply }));
+    } catch (error) {
+      showModelResult("error", error.message);
+    } finally {
+      $("#model-test").disabled = false;
+    }
+  });
+  $("#model-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      await api("/api/settings/model", { method: "PUT", body: JSON.stringify(modelFormBody()) });
+      await loadModelSettings();
+      $("#model-dialog").close();
+      toast(t("Model settings saved."));
+    } catch (error) {
+      showModelResult("error", error.message);
+    }
+  });
+  $("#model-forget").addEventListener("click", async () => {
+    if (!window.confirm(t("Forget the key entered here and the saved settings?"))) return;
+    try {
+      fillModelForm(await api("/api/settings/model", { method: "DELETE" }));
+      await loadModelSettings();
+    } catch (error) {
+      showModelResult("error", error.message);
+    }
+  });
+}
+
 // --- start -----------------------------------------------------------------------------------
 
 let selectTab;
@@ -779,6 +1159,11 @@ function applyLanguage(lang) {
   $("#log-pause").textContent = logs.paused ? t("Resume") : t("Pause");
   render();
   renderLogSessions();
+  if (watch.available) {
+    renderWatch();
+    renderPatterns();
+    renderIssues();
+  }
   loadSpecList().catch(() => {});
 }
 
@@ -791,6 +1176,8 @@ async function main() {
   setUpRecording();
   setUpChat();
   setUpLogs();
+  setUpModelSettings();
+  setUpIssues();
   try {
     const status = await api("/api/status");
     $("#device").textContent = status.device;
@@ -799,6 +1186,8 @@ async function main() {
     await loadSpecList();
     await loadChat();
     await loadLogSessions();
+    await loadModelSettings();
+    await loadIssuesTab();
   } catch (error) {
     toast(t("Cannot reach TVPilot: {message}", { message: error.message }));
   }
