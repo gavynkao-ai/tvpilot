@@ -1,11 +1,13 @@
 """Command-line entry point: ``tvpilot``."""
 
 import difflib
+import re
 import secrets
 import tempfile
 import threading
+import time
 import webbrowser
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,7 +21,7 @@ from tvpilot.agent import AgentTurn, VisionAgent
 from tvpilot.devices import DeviceError, RokuDevice, TVDevice
 from tvpilot.devices.discovery import discover
 from tvpilot.devices.roku import ECP_PORT
-from tvpilot.devices.simulator import SimulatedTV, SimulatorServer
+from tvpilot.devices.simulator import SimulatedTV, SimulatorConsole, SimulatorServer
 from tvpilot.generate import (
     GenerationError,
     Style,
@@ -30,6 +32,7 @@ from tvpilot.generate import (
 from tvpilot.llm import LLMError
 from tvpilot.llm.config import SETUP_HINT, load_model
 from tvpilot.llm.openai_compat import OpenAICompatModel
+from tvpilot.logs import LogError, LogSession, Transport, list_serial_ports, parse_source
 from tvpilot.record import Recorder, Recording, RecordingError, import_video
 from tvpilot.record.interactive import HELP, run_session
 from tvpilot.report import write_report
@@ -51,6 +54,7 @@ SIM_LOAD_TIME = 1.5  # seconds the simulated apps take to load, so pauses look r
 EXIT_FAILED = 1
 EXIT_USAGE = 2
 TURN_PREVIEW_CHARS = 90
+LOG_CONNECT_WAIT = 6.0  # seconds to wait for log sources before a run starts
 
 app = typer.Typer(
     name="tvpilot",
@@ -87,6 +91,16 @@ StyleOption = Annotated[
         "--style",
         help="exact: replay the recorded keys and add AI checkpoints (default with a key log). "
         "goals: describe the session as vision-agent goals (default for videos).",
+    ),
+]
+LogOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--log",
+        "-l",
+        help="Debug log to follow (repeatable): serial:/dev/ttyUSB0[?baud=N], "
+        "telnet://HOST[:PORT], ssh://[USER@]HOST[:PORT][?cmd=COMMAND], "
+        f"or '{SIM}' for the simulator's console. SSH passwords: TVPILOT_SSH_PASSWORD.",
     ),
 ]
 ReportOption = Annotated[
@@ -134,6 +148,8 @@ class _Session:
     device: TVDevice
     screen: FrameSource | None
     describe: Callable[[], str] | None = None  # text description of the screen (simulator only)
+    logs: tuple[LogSession, ...] = ()
+    tv: SimulatedTV | None = None  # with --device sim
 
 
 def _split_address(address: str) -> tuple[str, int]:
@@ -155,22 +171,59 @@ def _open_screen(value: str, stack: ExitStack) -> FrameSource:
     raise FrameError(f"--screen must be a capture card index or an http(s) URL, not {value!r}")
 
 
+def _open_log(
+    source: str,
+    stack: ExitStack,
+    tv: SimulatedTV | None,
+    *,
+    password: str | None = None,
+    log_file: Path | None = None,
+) -> LogSession:
+    """Start following a log source; it keeps reconnecting in the background until closed."""
+    if source == SIM:
+        if tv is None:
+            raise _fail(f"--log {SIM} needs --device {SIM}", EXIT_USAGE)
+        transport: Transport = SimulatorConsole(tv)
+    else:
+        try:
+            transport = parse_source(source, password=password)
+        except LogError as e:
+            raise _fail(str(e), EXIT_USAGE) from e
+    return stack.enter_context(LogSession(transport, log_file=log_file))
+
+
+def _wait_for_logs(sessions: Sequence[LogSession]) -> None:
+    for session in sessions:
+        if not session.wait_connected(LOG_CONNECT_WAIT):
+            typer.secho(
+                f"Log {session.name}: {session.error or 'not connected yet'} "
+                "(retrying in the background)",
+                fg=typer.colors.YELLOW,
+                err=True,
+            )
+
+
 @contextmanager
-def _open_session(target: str, screen: str | None = None) -> Iterator[_Session]:
+def _open_session(
+    target: str, screen: str | None = None, logs: Sequence[str] = ()
+) -> Iterator[_Session]:
     with ExitStack() as stack:
         source: FrameSource | None = None
         describe = None
+        tv = None
         if target == SIM:
             server = stack.enter_context(SimulatorServer(SimulatedTV(load_time=SIM_LOAD_TIME)))
             device = stack.enter_context(RokuDevice(server.host, port=server.port))
-            source = SimulatorFrameSource(server.tv)
-            describe = server.tv.describe
+            tv = server.tv
+            source = SimulatorFrameSource(tv)
+            describe = tv.describe
         else:
             host, port = _split_address(target)
             device = stack.enter_context(RokuDevice(host, port=port))
         if screen:
             source = _open_screen(screen, stack)
-        yield _Session(device, source, describe)
+        sessions = tuple(_open_log(log, stack, tv) for log in logs)
+        yield _Session(device, source, describe, sessions, tv)
 
 
 def _fail(message: str, code: int = EXIT_FAILED) -> typer.Exit:
@@ -204,7 +257,12 @@ def _print_retry(delay: float, reason: str) -> None:
 
 
 def _execute(
-    spec: TestSpec, device: str, screen: str | None, model_name: str | None, report: Path | None
+    spec: TestSpec,
+    device: str,
+    screen: str | None,
+    model_name: str | None,
+    report: Path | None,
+    logs: Sequence[str] = (),
 ) -> None:
     model = None
     if spec.needs_vision:
@@ -214,7 +272,8 @@ def _execute(
         model.on_retry = _print_retry
 
     try:
-        with _open_session(device, screen) as session:
+        with _open_session(device, screen, logs) as session:
+            _wait_for_logs(session.logs)
             agent = None
             if model is not None:
                 if session.screen is None:
@@ -225,7 +284,13 @@ def _execute(
                     )
                 agent = VisionAgent(session.device, session.screen, model, on_turn=_print_turn)
             typer.secho(spec.name, bold=True)
-            runner = Runner(session.device, agent=agent, screen=session.screen, on_step=_print_step)
+            runner = Runner(
+                session.device,
+                agent=agent,
+                screen=session.screen,
+                logs=session.logs,
+                on_step=_print_step,
+            )
             result = runner.run(spec)
     except FrameError as e:
         raise _fail(str(e)) from e
@@ -252,13 +317,16 @@ def run(
     screen: ScreenOption = None,
     model: ModelOption = None,
     report: ReportOption = None,
+    log: LogOption = None,
 ) -> None:
     """Run a test spec."""
     try:
         spec = load_spec(spec_file)
     except SpecError as e:
         raise _fail(str(e), EXIT_USAGE) from e
-    _execute(spec, device, screen, model, report)
+    if spec.fail_on_log and not log:
+        raise _fail("this spec checks the logs (fail_on_log): add --log SOURCE", EXIT_USAGE)
+    _execute(spec, device, screen, model, report, log or ())
 
 
 @app.command()
@@ -269,10 +337,11 @@ def goal(
     model: ModelOption = None,
     report: ReportOption = None,
     max_steps: Annotated[int, typer.Option(min=1, max=100, help="Max agent turns.")] = 15,
+    log: LogOption = None,
 ) -> None:
     """Let the vision agent reach a goal on the TV."""
     spec = TestSpec(name=f"Goal: {text}", steps=[GoalStep(goal=text, max_steps=max_steps)])
-    _execute(spec, device, screen, model, report)
+    _execute(spec, device, screen, model, report, log or ())
 
 
 def _require_model(model_name: str | None) -> OpenAICompatModel:
@@ -466,14 +535,22 @@ def serve(
     open_browser: Annotated[
         bool, typer.Option("--open/--no-open", help="Open the browser.")
     ] = True,
+    log: LogOption = None,
+    log_dir: Annotated[
+        Path | None,
+        typer.Option(help="Also save every log session to a file in this directory."),
+    ] = None,
 ) -> None:
     """Open the web UI: live screen, remote, runs, goals, and recording."""
     import uvicorn  # noqa: PLC0415 - only needed for this command
 
     from tvpilot.video.shared import LatestFrame  # noqa: PLC0415
     from tvpilot.web import WebState, create_app  # noqa: PLC0415
+    from tvpilot.web.logs import log_file_for  # noqa: PLC0415
 
     token = None if host in LOOPBACK_HOSTS else secrets.token_urlsafe(16)
+    if log is None and device == SIM:
+        log = [SIM]  # the simulator's console, so the Logs tab has something to show
     try:
         with _open_session(device, screen) as session, ExitStack() as stack:
             shared = stack.enter_context(LatestFrame(session.screen)) if session.screen else None
@@ -485,7 +562,13 @@ def serve(
                 model_factory=lambda: load_model(model=model),
                 describe=session.describe,
                 token=token,
+                log_dir=log_dir.resolve() if log_dir else None,
+                simulator=session.tv,
             )
+            for source in log or ():
+                name = SimulatorConsole.label if source == SIM else source
+                log_file = log_file_for(state.log_dir, name)
+                state.logs.adopt(_open_log(source, stack, session.tv, log_file=log_file))
             url = f"http://{'localhost' if host in LOOPBACK_HOSTS else host}:{port}/"
             if token:
                 url += f"?token={token}"
@@ -496,9 +579,76 @@ def serve(
             typer.secho(f"TVPilot is running at {url}  (Ctrl+C to stop)", bold=True)
             if open_browser:
                 threading.Timer(1.0, webbrowser.open, [url]).start()
+            stack.callback(state.logs.close_all)
             uvicorn.run(create_app(state), host=host, port=port, log_level="warning")
     except FrameError as e:
         raise _fail(str(e)) from e
+
+
+@app.command()
+def logs(
+    sources: Annotated[
+        list[str] | None,
+        typer.Argument(
+            help="serial:/dev/ttyUSB0[?baud=N], telnet://HOST[:PORT], "
+            "or ssh://[USER@]HOST[:PORT][?cmd=COMMAND]. Several are shown together."
+        ),
+    ] = None,
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Also append the lines to this file.")
+    ] = None,
+    grep: Annotated[
+        str | None, typer.Option("--grep", "-g", help="Only show lines matching this regex.")
+    ] = None,
+    timestamps: Annotated[
+        bool, typer.Option("--timestamps/--no-timestamps", help="Show when each line arrived.")
+    ] = True,
+    ask_password: Annotated[
+        bool, typer.Option("--ask-password", help="Prompt for the SSH password.")
+    ] = False,
+    duration: Annotated[
+        float | None, typer.Option(min=0, help="Stop after this many seconds.")
+    ] = None,
+    ports: Annotated[
+        bool, typer.Option("--ports", help="List the serial ports on this computer and exit.")
+    ] = False,
+) -> None:
+    """Follow debug logs from UART, Telnet, or SSH consoles until Ctrl+C."""
+    if ports:
+        found = list_serial_ports()
+        if not found:
+            raise _fail("no serial ports found (serial ports need: pip install 'tvpilot[serial]')")
+        for port in found:
+            typer.echo(f"{port.device}  {port.description}".rstrip())
+        return
+    if not sources:
+        raise _fail("give at least one log source, or --ports", EXIT_USAGE)
+    try:
+        pattern = re.compile(grep) if grep else None
+    except re.error as e:
+        raise _fail(f"invalid --grep pattern: {e}", EXIT_USAGE) from e
+    password = typer.prompt("SSH password", hide_input=True) if ask_password else None
+    deadline = None if duration is None else time.monotonic() + duration
+    several = len(sources) > 1
+    with ExitStack() as stack:
+        sessions = [_open_log(source, stack, None, password=password) for source in sources]
+        file = stack.enter_context(output.open("a", encoding="utf-8")) if output else None
+        cursors = [0] * len(sessions)
+        try:
+            while deadline is None or time.monotonic() < deadline:
+                for n, session in enumerate(sessions):
+                    timeout = 0.2 / len(sessions)
+                    for line in session.lines_since(cursors[n], timeout=timeout):
+                        cursors[n] = line.id + 1
+                        if pattern and not pattern.search(line.text):
+                            continue
+                        text = line.format(timestamps=timestamps, source=several)
+                        typer.secho(text, dim=line.kind != "rx")
+                        if file:
+                            file.write(line.format(source=several) + "\n")
+                            file.flush()
+        except KeyboardInterrupt:
+            pass
 
 
 @app.command()

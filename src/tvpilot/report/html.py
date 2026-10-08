@@ -6,6 +6,7 @@ from html import escape
 from pathlib import Path
 
 from tvpilot.agent.loop import AgentTurn
+from tvpilot.logs.session import LineKind, LogLine
 from tvpilot.spec.runner import RunResult, StepResult, StepStatus
 
 _CSS = """
@@ -45,6 +46,10 @@ details { margin-top: 10px; } summary { cursor: pointer; color: var(--muted); }
   padding: 12px 0; border-top: 1px solid var(--border); }
 .turn p { margin: 0 0 6px; } .k { color: var(--muted); font-size: 13px; }
 code { background: var(--code); padding: 1px 6px; border-radius: 4px; }
+pre.log { margin: 8px 0 0; padding: 10px; max-height: 360px; overflow: auto;
+  background: var(--code); border-radius: 6px; font-size: 12px; line-height: 1.45;
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+pre.log .tx { color: var(--pass); } pre.log .info { color: var(--muted); }
 @media (max-width: 640px) { .turn { grid-template-columns: 1fr; } }
 """
 
@@ -72,6 +77,21 @@ def _turn(turn: AgentTurn) -> str:
     return "".join(parts)
 
 
+def _log(lines: tuple[LogLine, ...], failed: bool) -> str:
+    several = len({line.source for line in lines}) > 1
+    rows = []
+    for line in lines:
+        text = escape(line.format(source=several))
+        if line.kind is not LineKind.RX:
+            text = f'<span class="{line.kind}">{text}</span>'
+        rows.append(text)
+    count = f"{len(lines)} line{'s' if len(lines) != 1 else ''}"
+    return (
+        f"<details{' open' if failed else ''}><summary>Log: {count}</summary>"
+        f'<pre class="log">{chr(10).join(rows)}</pre></details>'
+    )
+
+
 def _step(step: StepResult) -> str:
     status = step.status.value
     parts = [
@@ -93,6 +113,8 @@ def _step(step: StepResult) -> str:
         )
         parts.extend(_turn(turn) for turn in step.turns)
         parts.append("</details>")
+    if step.logs:
+        parts.append(_log(step.logs, step.status is StepStatus.FAILED))
     if step.screenshot:
         parts.append(_img(step.screenshot, f"Screen after step {step.index}", "shot"))
     parts.append("</section>")

@@ -14,6 +14,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- English and Traditional Chinese in the web UI, switched from the top bar; the choice is
+  remembered, and the browser's language is used the first time.
+- Debug logs from UART (serial), Telnet, and SSH consoles: a Logs tab in the web UI (several
+  sessions at once, live view, filter, commands, download), `tvpilot logs`, and `--log` for
+  `run`, `goal`, and `serve`. Each step keeps the log lines received while it ran, shown in the
+  HTML report and given to the chat assistant; `fail_on_log` patterns in a spec fail the step
+  on a match. Sessions reconnect after a reboot or an unplugged cable. Optional extras:
+  `tvpilot[serial]`, `tvpilot[ssh]`. The simulator has a console (`--log sim`) for trying it.
 - Chat in the web UI: questions about the screen, TV control via proposed goals or keys, failure
   analysis with the screens leading up to the failure, and new or edited specs shown as diffs.
   Every action waits for the user's confirmation.

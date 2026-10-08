@@ -1,5 +1,7 @@
 // TVPilot web UI. No framework and no build step: plain DOM, fetch, and Server-Sent Events.
 
+import { initialLanguage, language, setLanguage, t } from "./i18n.js";
+
 const $ = (selector) => document.querySelector(selector);
 
 const state = {
@@ -60,12 +62,12 @@ function render() {
   pill.className = "pill";
   if (state.recording) {
     pill.classList.add("recording");
-    pill.textContent = "Recording";
+    pill.textContent = t("Recording");
   } else if (state.busy) {
     pill.classList.add("running");
-    pill.textContent = `Running · ${state.jobTitle ?? ""}`;
+    pill.textContent = t("Running · {title}", { title: state.jobTitle ?? "" });
   } else {
-    pill.textContent = "Ready";
+    pill.textContent = t("Ready");
   }
   $("#stop").hidden = !state.busy;
   $("#rec-badge").hidden = !state.recording;
@@ -78,7 +80,7 @@ function render() {
   $("#record-start").hidden = state.recording;
   $("#record-stop").hidden = !state.recording;
   $("#save-spec").disabled = !$("#spec-text").value.trim();
-  $("#save-spec").textContent = state.specPath ? "Save" : "Save as…";
+  $("#save-spec").textContent = state.specPath ? t("Save") : t("Save as…");
 }
 
 // --- screen and remote -----------------------------------------------------------------------
@@ -178,7 +180,7 @@ function setUpTabs() {
 async function loadSpecList(selected = state.specPath) {
   const select = $("#spec-select");
   const paths = await api("/api/specs");
-  select.replaceChildren(el("option", { value: "", text: "Choose a spec…" }));
+  select.replaceChildren(el("option", { value: "", text: t("Choose a spec…") }));
   for (const path of paths) select.append(el("option", { value: path, text: path }));
   select.value = selected && paths.includes(selected) ? selected : "";
 }
@@ -199,7 +201,7 @@ function setUpSpecs() {
   );
   $("#save-spec").addEventListener("click", async () => {
     if (!state.specPath) {
-      const name = window.prompt("Save as (a .yaml file in the specs folder):", "new-spec.yaml");
+      const name = window.prompt(t("Save as (a .yaml file in the specs folder):"), "new-spec.yaml");
       if (!name) return;
       state.specPath = name.endsWith(".yaml") || name.endsWith(".yml") ? name : `${name}.yaml`;
     }
@@ -208,7 +210,7 @@ function setUpSpecs() {
         method: "PUT",
         body: JSON.stringify({ text: $("#spec-text").value }),
       });
-      toast(`Saved ${saved.path} (${saved.steps} steps)`);
+      toast(t("Saved {path} ({steps} steps)", { path: saved.path, steps: saved.steps }));
       await loadSpecList(saved.path);
     } catch (error) {
       toast(error.message);
@@ -216,7 +218,7 @@ function setUpSpecs() {
   });
   $("#run-spec").addEventListener("click", async () => {
     const text = $("#spec-text").value.trim();
-    if (!text) return toast("Choose a spec or write one first.");
+    if (!text) return toast(t("Choose a spec or write one first."));
     try {
       await post("/api/run", { text });
     } catch (error) {
@@ -225,7 +227,7 @@ function setUpSpecs() {
   });
   $("#run-goal").addEventListener("click", async () => {
     const text = $("#goal-text").value.trim();
-    if (!text) return toast("Describe the goal first.");
+    if (!text) return toast(t("Describe the goal first."));
     try {
       await post("/api/goal", { text, max_steps: Number($("#goal-steps").value) || 15 });
     } catch (error) {
@@ -290,7 +292,7 @@ function markRunning(index) {
   const badge = item.querySelector(".badge");
   if (badge.classList.contains("pending")) {
     badge.className = "badge running";
-    badge.textContent = "RUN";
+    badge.textContent = t("RUN");
   }
 }
 
@@ -301,7 +303,7 @@ function updateStep(step) {
   item.className = `step ${step.status}`;
   const badge = item.querySelector(".badge");
   badge.className = `badge ${step.status}`;
-  badge.textContent = BADGES[step.status] ?? step.status;
+  badge.textContent = BADGES[step.status] ? t(BADGES[step.status]) : step.status;
   if (step.status !== "skipped") item.querySelector(".dur").textContent = `${step.duration.toFixed(2)}s`;
   if (step.message) item.append(el("p", { class: "message", text: step.message }));
   state.currentStep = step.index + 1;
@@ -311,17 +313,17 @@ function updateStep(step) {
 function addTurn(turn) {
   const item = stepItem(state.currentStep) ?? addStep(state.currentStep, "agent");
   const details = turn.reasoning
-    ? el("details", {}, el("summary", { text: "Reasoning" }), el("p", { text: turn.reasoning }))
+    ? el("details", {}, el("summary", { text: t("Reasoning") }), el("p", { text: turn.reasoning }))
     : null;
   item.querySelector(".turns").append(
     el(
       "li",
       { class: "turn" },
-      el("img", { src: turn.image, alt: `Screen at turn ${turn.index}` }),
+      el("img", { src: turn.image, alt: t("Screen at turn {index}", { index: turn.index }) }),
       el(
         "div",
         {},
-        el("div", { class: "action", text: `turn ${turn.index}: ${turn.action} · ${turn.duration}s` }),
+        el("div", { class: "action", text: t("turn {index}: {action} · {duration}s", { index: turn.index, action: turn.action, duration: turn.duration }) }),
         el("div", { class: "obs", text: turn.observation }),
         turn.note ? el("div", { class: "log", text: turn.note }) : null,
         details,
@@ -333,10 +335,10 @@ function addTurn(turn) {
 function addResult(event) {
   const item = el("li", { class: `result ${event.status}` });
   item.append(el("span", { text: event.summary || event.message || event.status }));
-  if (event.report) item.append(el("a", { href: event.report, target: "_blank", rel: "noopener", text: "Open report" }));
-  if (event.note) item.append(el("span", { class: "note", text: `Note: ${event.note}` }));
+  if (event.report) item.append(el("a", { href: event.report, target: "_blank", rel: "noopener", text: t("Open report") }));
+  if (event.note) item.append(el("span", { class: "note", text: t("Note: {note}", { note: event.note }) }));
   if (event.spec_text) {
-    const open = el("button", { class: "btn small", text: "Open in editor" });
+    const open = el("button", { class: "btn small", text: t("Open in editor") });
     open.addEventListener("click", async () => {
       await loadSpecList(event.spec_path);
       await openSpec(event.spec_path);
@@ -353,7 +355,7 @@ function handle(event) {
   switch (event.type) {
     case "job_started":
       feed().replaceChildren(
-        el("li", { class: "job-title" }, el("span", { class: "tag", text: event.job.kind }), el("span", { text: event.job.title })),
+        el("li", { class: "job-title" }, el("span", { class: "tag", text: t(event.job.kind) }), el("span", { text: event.job.title })),
       );
       state.busy = true;
       state.jobTitle = event.job.title;
@@ -375,7 +377,7 @@ function handle(event) {
     case "recording":
       state.recording = event.active;
       if (event.active) {
-        feed().replaceChildren(el("li", { class: "log", text: `Recording to ${event.path}. Use the remote or your keyboard.` }));
+        feed().replaceChildren(el("li", { class: "log", text: t("Recording to {path}. Use the remote or your keyboard.", { path: event.path }) }));
       }
       break;
     case "job_finished":
@@ -446,7 +448,7 @@ function actionCard(action) {
       button.disabled = true;
       try {
         await run();
-        buttons.replaceWith(el("div", { class: "done", text: "Done." }));
+        buttons.replaceWith(el("div", { class: "done", text: t("Done.") }));
       } catch (error) {
         button.disabled = false;
         toast(error.message);
@@ -456,17 +458,17 @@ function actionCard(action) {
   };
 
   if (action.type === "goal") {
-    card.append(el("div", { class: "what", text: `Run the agent: ${action.goal}` }));
-    confirm("Run goal", () => post("/api/goal", { text: action.goal, max_steps: action.max_steps }));
+    card.append(el("div", { class: "what", text: t("Run the agent: {goal}", { goal: action.goal }) }));
+    confirm(t("Run goal"), () => post("/api/goal", { text: action.goal, max_steps: action.max_steps }));
   } else if (action.type === "press") {
-    card.append(el("div", { class: "what", text: `Press ${action.keys.join(", ")}` }));
-    confirm("Press", () => post("/api/press", { keys: action.keys }));
+    card.append(el("div", { class: "what", text: t("Press {keys}", { keys: action.keys.join(", ") }) }));
+    confirm(t("Press"), () => post("/api/press", { keys: action.keys }));
   } else if (action.type === "spec") {
     const current = $("#spec-text").value;
     card.append(el("div", { class: "what", text: action.summary }));
     const before = action.before ?? current;
     card.append(before.trim() ? diffBlock(before, action.yaml) : el("pre", { class: "diff", text: action.yaml }));
-    confirm("Apply to editor", async () => {
+    confirm(t("Apply to editor"), async () => {
       $("#spec-text").value = action.yaml;
       if (!current.trim()) state.specPath = null; // a new spec: Save asks for a name
       selectTab($("#tab-run"));
@@ -532,16 +534,263 @@ async function loadChat() {
   for (const message of messages) addMessage(message.role, message.text, message.action);
 }
 
+// --- logs ------------------------------------------------------------------------------------
+
+const MAX_LOG_LINES = 5000; // older lines leave the page (the server keeps more; see Download)
+const LOG_ALERT = /panic|fatal|crash|exception|segfault|oops|\berror\b|\bfail(ed|ure)?\b/i;
+const LOG_WARN = /\bwarn(ing)?\b/i;
+
+const logs = {
+  sessions: [],
+  current: null, // id of the session shown
+  stream: null, // its EventSource
+  paused: false, // stop following new lines
+  match: null, // filter predicate, or null for every line
+  history: [],
+  historyIndex: 0,
+  portsLoaded: false,
+};
+
+const logView = () => $("#log-view");
+
+function logStatusText(session) {
+  if (!session) return "";
+  const labels = { connected: "connected", connecting: "connecting…", reconnecting: "reconnecting…", closed: "closed" };
+  const status = labels[session.status] ? t(labels[session.status]) : session.status;
+  return `${session.label} · ${status}${session.error && session.status !== "connected" ? ` · ${session.error}` : ""}`;
+}
+
+function renderLogSessions() {
+  const list = $("#log-session-list");
+  list.replaceChildren();
+  for (const session of logs.sessions) {
+    const chip = el(
+      "button",
+      { class: "log-chip", type: "button", "aria-pressed": String(session.id === logs.current), title: logStatusText(session) },
+      el("span", { class: `dot ${session.status}` }),
+      el("span", { text: session.name }),
+    );
+    chip.addEventListener("click", () => showLog(session.id));
+    list.append(chip);
+  }
+  const session = logs.sessions.find((s) => s.id === logs.current);
+  $("#log-status").textContent = logStatusText(session);
+  for (const id of ["#log-clear", "#log-close", "#log-pause", "#log-input"]) $(id).disabled = !session;
+  $("#log-download").hidden = !session;
+  if (session) $("#log-download").href = `/api/logs/${session.id}/download`;
+  $("#tab-logs").textContent = logs.sessions.length ? t("Logs ({count})", { count: logs.sessions.length }) : t("Logs");
+}
+
+async function loadLogSessions(select = logs.current) {
+  const data = await api("/api/logs");
+  logs.sessions = data.sessions;
+  $('#log-type option[value="sim"]').hidden = !data.simulator;
+  const ids = logs.sessions.map((s) => s.id);
+  const next = ids.includes(select) ? select : (ids[0] ?? null);
+  if (next !== logs.current || !logs.stream) showLog(next);
+  else renderLogSessions();
+}
+
+function showLog(id) {
+  logs.stream?.close();
+  logs.stream = null;
+  logs.current = id;
+  logView().replaceChildren();
+  if (id == null) {
+    logView().append(el("div", { class: "log-empty muted", text: t("Connect a serial port, Telnet, or SSH console to see its log here.") }));
+  } else {
+    const source = new EventSource(`/api/logs/${id}/stream`);
+    source.onmessage = (message) => {
+      const data = JSON.parse(message.data);
+      const session = logs.sessions.find((s) => s.id === id);
+      if (session) Object.assign(session, { status: data.status, error: data.error });
+      appendLogLines(data.lines);
+      renderLogSessions();
+    };
+    logs.stream = source;
+  }
+  renderLogSessions();
+}
+
+function formatTime(seconds) {
+  const date = new Date(seconds * 1000);
+  const pad = (n, width = 2) => String(n).padStart(width, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`;
+}
+
+function appendLogLines(lines) {
+  if (!lines.length) return;
+  const view = logView();
+  view.querySelector(".log-empty")?.remove();
+  const fragment = document.createDocumentFragment();
+  for (const line of lines) {
+    let kind = line.kind;
+    if (kind === "rx" && LOG_ALERT.test(line.text)) kind = "rx alert";
+    else if (kind === "rx" && LOG_WARN.test(line.text)) kind = "rx warn";
+    const prefix = { tx: "> ", info: "-- " }[line.kind] ?? "";
+    const row = el("div", { class: `log-line ${kind}` }, el("span", { class: "t", text: formatTime(line.time) }), el("span", { text: prefix + line.text }));
+    row.dataset.text = line.text;
+    row.hidden = logs.match ? !logs.match(line.text) : false;
+    fragment.append(row);
+  }
+  view.append(fragment);
+  const extra = view.childElementCount - MAX_LOG_LINES;
+  for (let i = 0; i < extra; i++) view.firstElementChild.remove();
+  if (!logs.paused) view.scrollTop = view.scrollHeight;
+}
+
+function setLogFilter(text) {
+  logs.match = null;
+  $("#log-filter").classList.remove("invalid");
+  const regex = text.match(/^\/(.+)\/([a-z]*)$/);
+  if (regex) {
+    try {
+      const pattern = new RegExp(regex[1], regex[2] || "i");
+      logs.match = (line) => pattern.test(line);
+    } catch {
+      $("#log-filter").classList.add("invalid");
+    }
+  } else if (text) {
+    const needle = text.toLowerCase();
+    logs.match = (line) => line.toLowerCase().includes(needle);
+  }
+  for (const row of logView().querySelectorAll(".log-line")) {
+    row.hidden = logs.match ? !logs.match(row.dataset.text) : false;
+  }
+}
+
+function logSourceFromForm() {
+  const type = $("#log-type").value;
+  const value = (id) => $(id).value.trim();
+  if (type === "sim") return "sim";
+  if (type === "serial") {
+    if (!value("#log-port")) throw new Error(t("Choose a serial port."));
+    return `serial:${value("#log-port")}?baud=${$("#log-baud").value}`;
+  }
+  const host = value("#log-host");
+  if (!host) throw new Error(t("Enter the host."));
+  const port = value("#log-tcp-port") ? `:${value("#log-tcp-port")}` : "";
+  if (type === "telnet") return `telnet://${host}${port}`;
+  const user = value("#log-user") ? `${encodeURIComponent(value("#log-user"))}@` : "";
+  const query = new URLSearchParams();
+  if (value("#log-command")) query.set("cmd", value("#log-command"));
+  if ($("#log-hostkey").checked) query.set("hostkey", "accept");
+  const suffix = query.toString() ? `?${query}` : "";
+  return `ssh://${user}${host}${port}${suffix}`;
+}
+
+function showLogFields() {
+  const type = $("#log-type").value;
+  for (const field of document.querySelectorAll("#log-connect [data-for]")) {
+    field.hidden = !field.dataset.for.split(" ").includes(type);
+  }
+  $("#log-tcp-port").placeholder = type === "ssh" ? "22" : "23";
+}
+
+async function loadSerialPorts() {
+  if (logs.portsLoaded) return;
+  logs.portsLoaded = true;
+  const ports = await api("/api/logs/ports").catch(() => []);
+  $("#log-ports").replaceChildren(...ports.map((port) => el("option", { value: port.device, text: port.description })));
+  if (ports.length && !$("#log-port").value) $("#log-port").value = ports[0].device;
+}
+
+function toggleLogConnect(open) {
+  $("#log-connect").hidden = !open;
+  $("#log-connect-toggle").setAttribute("aria-expanded", String(open));
+  if (open) {
+    showLogFields();
+    loadSerialPorts();
+    $("#log-type").focus();
+  }
+}
+
+function setUpLogs() {
+  $("#log-connect-toggle").addEventListener("click", () => toggleLogConnect($("#log-connect").hidden));
+  $("#log-connect-cancel").addEventListener("click", () => toggleLogConnect(false));
+  $("#log-type").addEventListener("change", showLogFields);
+  $("#log-connect").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      const session = await post("/api/logs", {
+        source: logSourceFromForm(),
+        name: $("#log-name").value.trim() || null,
+        password: $("#log-password").value || null,
+      });
+      $("#log-password").value = "";
+      $("#log-name").value = "";
+      toggleLogConnect(false);
+      if (session.error) toast(t("{name}: {error} (retrying)", { name: session.name, error: session.error }));
+      await loadLogSessions(session.id);
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  $("#log-filter").addEventListener("input", (event) => setLogFilter(event.target.value.trim()));
+  $("#log-times").addEventListener("change", (event) => logView().classList.toggle("no-times", !event.target.checked));
+  $("#log-pause").addEventListener("click", () => {
+    logs.paused = !logs.paused;
+    $("#log-pause").textContent = logs.paused ? t("Resume") : t("Pause");
+    $("#log-pause").setAttribute("aria-pressed", String(logs.paused));
+    if (!logs.paused) logView().scrollTop = logView().scrollHeight;
+  });
+  $("#log-clear").addEventListener("click", async () => {
+    if (logs.current == null) return;
+    await post(`/api/logs/${logs.current}/clear`).catch((e) => toast(e.message));
+    logView().replaceChildren();
+  });
+  $("#log-close").addEventListener("click", async () => {
+    if (logs.current == null) return;
+    await api(`/api/logs/${logs.current}`, { method: "DELETE" }).catch((e) => toast(e.message));
+    await loadLogSessions(null);
+  });
+  $("#log-send").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (logs.current == null) return;
+    const input = $("#log-input");
+    const text = input.value;
+    if (text && logs.history.at(-1) !== text) logs.history.push(text);
+    logs.historyIndex = logs.history.length;
+    input.value = "";
+    await post(`/api/logs/${logs.current}/send`, { text }).catch((e) => toast(e.message));
+  });
+  $("#log-input").addEventListener("keydown", (event) => {
+    const step = { ArrowUp: -1, ArrowDown: 1 }[event.key];
+    if (!step || !logs.history.length) return;
+    event.preventDefault();
+    logs.historyIndex = Math.min(logs.history.length, Math.max(0, logs.historyIndex + step));
+    event.target.value = logs.history[logs.historyIndex] ?? "";
+  });
+}
+
 // --- start -----------------------------------------------------------------------------------
 
 let selectTab;
 
+const LANGUAGE_NAMES = { en: "English", "zh-TW": "中文" };
+
+function applyLanguage(lang) {
+  setLanguage(lang);
+  const other = language() === "en" ? "zh-TW" : "en";
+  const button = $("#lang");
+  button.textContent = LANGUAGE_NAMES[other];
+  button.lang = other;
+  button.title = LANGUAGE_NAMES[other];
+  $("#log-pause").textContent = logs.paused ? t("Resume") : t("Pause");
+  render();
+  renderLogSessions();
+  loadSpecList().catch(() => {});
+}
+
 async function main() {
+  applyLanguage(initialLanguage());
+  $("#lang").addEventListener("click", () => applyLanguage(language() === "en" ? "zh-TW" : "en"));
   selectTab = setUpTabs();
   setUpRemote();
   setUpSpecs();
   setUpRecording();
   setUpChat();
+  setUpLogs();
   try {
     const status = await api("/api/status");
     $("#device").textContent = status.device;
@@ -549,8 +798,9 @@ async function main() {
     startScreen(status.has_screen);
     await loadSpecList();
     await loadChat();
+    await loadLogSessions();
   } catch (error) {
-    toast(`Cannot reach TVPilot: ${error.message}`);
+    toast(t("Cannot reach TVPilot: {message}", { message: error.message }));
   }
   render();
   connectEvents();

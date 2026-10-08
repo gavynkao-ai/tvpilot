@@ -1,7 +1,8 @@
 """Execution of a :class:`TestSpec` against a device."""
 
+import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import assert_never
@@ -9,6 +10,7 @@ from typing import assert_never
 from tvpilot.agent.loop import AgentResult, AgentTurn, VisionAgent
 from tvpilot.devices.base import DeviceError, TVDevice, resolve_app
 from tvpilot.llm.base import Usage
+from tvpilot.logs.session import LineKind, LogLine, LogSession
 from tvpilot.spec.models import (
     AssertAppStep,
     AssertScreenStep,
@@ -23,6 +25,7 @@ from tvpilot.spec.models import (
 from tvpilot.video.frames import FrameError, FrameSource, encode_jpeg
 
 REPORT_IMAGE_WIDTH = 640
+MAX_LOG_LINES_PER_STEP = 1000  # the latest ones are kept
 
 
 class StepStatus(StrEnum):
@@ -41,6 +44,7 @@ class StepResult:
     screenshot: bytes | None = None  # JPEG of the screen after the step
     turns: tuple[AgentTurn, ...] = ()  # vision agent trace, for goal / assert_screen steps
     usage: Usage = Usage()
+    logs: tuple[LogLine, ...] = ()  # debug log lines received while the step ran
 
 
 @dataclass
@@ -75,6 +79,8 @@ class Runner:
 
     With a ``screen``, a screenshot is kept after every step for reports. With an ``agent``,
     ``goal`` and ``assert_screen`` steps can run (and the agent's screen is used by default).
+    With ``logs``, each step keeps the log lines received while it ran, and fails if one of them
+    matches the spec's ``fail_on_log`` patterns.
     """
 
     def __init__(
@@ -83,6 +89,7 @@ class Runner:
         *,
         agent: VisionAgent | None = None,
         screen: FrameSource | None = None,
+        logs: Sequence[LogSession] = (),
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         on_step: Callable[[StepResult], None] | None = None,
@@ -92,6 +99,7 @@ class Runner:
         self.agent = agent
         self._should_stop = should_stop
         self.screen = screen or (agent.screen if agent else None)
+        self.logs = tuple(logs)
         self._sleep = sleep
         self._clock = clock
         self._on_step = on_step
@@ -99,7 +107,17 @@ class Runner:
     def run(self, spec: TestSpec) -> RunResult:
         result = RunResult(spec.name)
         failed = False
+        patterns = [re.compile(pattern) for pattern in spec.fail_on_log]
+        problem = ""
+        if patterns and not self.logs:
+            problem = "this spec checks the logs (fail_on_log), but no log source is open"
         for index, step in enumerate(spec.steps, start=1):
+            if problem:
+                failed = True
+                failure = StepResult(index, step.label(), StepStatus.FAILED, 0.0, problem)
+                self._record(result, failure)
+                problem = ""
+                continue
             if not failed and self._should_stop():
                 result.stopped = failed = True
             if failed:
@@ -109,6 +127,7 @@ class Runner:
                 )
                 continue
             start = self._clock()
+            cursors = [session.next_id for session in self.logs]
             agent: AgentResult | None = None
             try:
                 agent = self._execute(step)
@@ -121,6 +140,11 @@ class Runner:
             else:
                 status, message = StepStatus.PASSED, ""
             elapsed = self._clock() - start
+            logs = self._logs_since(cursors)
+            match = _first_match(logs, patterns)
+            if match and status is StepStatus.PASSED:
+                failed = True
+                status, message = StepStatus.FAILED, match
             self._record(
                 result,
                 StepResult(
@@ -132,6 +156,7 @@ class Runner:
                     screenshot=self._screenshot(),
                     turns=tuple(agent.turns) if agent else (),
                     usage=agent.usage if agent else Usage(),
+                    logs=logs,
                 ),
             )
         return result
@@ -140,6 +165,15 @@ class Runner:
         result.steps.append(step)
         if self._on_step:
             self._on_step(step)
+
+    def _logs_since(self, cursors: list[int]) -> tuple[LogLine, ...]:
+        lines = [
+            line
+            for session, cursor in zip(self.logs, cursors, strict=True)
+            for line in session.lines_since(cursor)
+        ]
+        lines.sort(key=lambda line: line.time)
+        return tuple(lines[-MAX_LOG_LINES_PER_STEP:])
 
     def _screenshot(self) -> bytes | None:
         if self.screen is None:
@@ -190,3 +224,15 @@ class Runner:
             raise StepFailed(f"expected app {expected!r}, but the home screen is showing")
         if wanted not in (active.id.casefold(), active.name.casefold()):
             raise StepFailed(f"expected app {expected!r}, but {active.name!r} is in front")
+
+
+def _first_match(lines: Sequence[LogLine], patterns: Sequence[re.Pattern[str]]) -> str:
+    """A failure message for the first received line that matches a pattern, or ``""``."""
+    for line in lines:
+        if line.kind is not LineKind.RX:
+            continue
+        for pattern in patterns:
+            if pattern.search(line.text):
+                where = f" ({line.source})" if line.source else ""
+                return f"log{where} matched {pattern.pattern!r}: {line.text[:200]}"
+    return ""

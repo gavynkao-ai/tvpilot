@@ -102,6 +102,7 @@ class SimulatedTV:
         self._clock = clock
         self._launched_at = 0.0
         self._lock = threading.RLock()
+        self._console_listeners: list[Callable[[str], None]] = []
         self.reset()
 
     def reset(self) -> None:
@@ -118,6 +119,23 @@ class SimulatedTV:
             self.typed_text = ""
             self.selections: dict[str, str] = {}
             self.key_log: list[str] = []
+
+    def add_console_listener(self, listener: Callable[[str], None]) -> None:
+        """Call ``listener`` with each line the TV writes to its debug console."""
+        with self._lock:
+            self._console_listeners.append(listener)
+
+    def remove_console_listener(self, listener: Callable[[str], None]) -> None:
+        with self._lock:
+            if listener in self._console_listeners:
+                self._console_listeners.remove(listener)
+
+    def console(self, message: str) -> None:
+        """Write a line to the debug console."""
+        with self._lock:
+            listeners = list(self._console_listeners)
+        for listener in listeners:
+            listener(message)
 
     @property
     def tiles(self) -> list[str]:
@@ -143,9 +161,11 @@ class SimulatedTV:
         key = normalize_key(key)
         with self._lock:
             self.key_log.append(key)
+            self.console(f"input: key {key}")
             if not self.power_on:
                 if key == "PowerOn":
                     self.power_on = True
+                    self.console("power: on")
                 return
             if key.startswith(LITERAL_PREFIX):
                 self.typed_text += key[len(LITERAL_PREFIX) :]
@@ -169,6 +189,7 @@ class SimulatedTV:
             self.active_app = app
             self.playing = False
             self._launched_at = self._clock()
+            self.console(f"app: launching {app.name} (id {app.id})")
 
     def describe(self) -> str:
         """A one-line, human-readable description of what is on screen."""
@@ -236,6 +257,8 @@ class SimulatedTV:
         return trail
 
     def _go_home(self, focus: int = 0) -> None:
+        if self.active_app is not None:
+            self.console(f"app: {self.active_app.name} exited")
         self.screen = Screen.HOME
         self.focus = focus
         self.menu_path = []
@@ -245,6 +268,7 @@ class SimulatedTV:
     def _handle_global_key(self, key: str) -> bool:
         if key == "PowerOff":
             self.power_on = False
+            self.console("power: standby")
         elif key == "Home":
             self._go_home()
         elif key == "VolumeUp":
@@ -293,6 +317,7 @@ class SimulatedTV:
                 self.focus = 0
             elif key == "Select":
                 self.selections[menu.label] = child.label
+                self.console(f"settings: {menu.label} = {child.label}")
         elif key in ("Back", "Left"):
             if self.menu_path:
                 self.focus = self.menu_path.pop()
@@ -305,3 +330,6 @@ class SimulatedTV:
             self._go_home(focus=self.installed_apps.index(self.active_app))
         elif key in ("Play", "Select"):
             self.playing = not self.playing
+            assert self.active_app is not None
+            state = "playing" if self.playing else "paused"
+            self.console(f"player: {self.active_app.name} {state}")

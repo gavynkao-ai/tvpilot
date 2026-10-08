@@ -11,6 +11,8 @@ TVPilot is pre-1.0. This is the rough plan; issues and discussion are welcome.
 - Recording sessions and generating specs from them (keys verified, measured waits) or from videos
 - Web UI with live view, remote, runs, goals, recording, and a chat assistant
 - Self-contained HTML reports with every screenshot and agent turn
+- Debug logs from serial (UART), Telnet, and SSH consoles, in the web UI and in runs, with
+  `fail_on_log` patterns
 
 ## Next
 
@@ -23,7 +25,6 @@ TVPilot is pre-1.0. This is the rough plan; issues and discussion are welcome.
 ## Later
 
 - **Android TV / Google TV driver** (adb), behind the same `TVDevice` interface
-- **Log monitoring**: watch a serial console or a network log stream during a run and fail on
-  patterns such as crashes
+- **More log sources**: adb logcat for Android TV, and syslog over the network
 - **Several devices at once**: run a suite across devices in parallel
 - **Flakiness tools**: rerun failed steps, and compare reports between runs

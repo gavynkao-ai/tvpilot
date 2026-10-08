@@ -30,6 +30,7 @@ from tvpilot.agent import AgentSettings, AgentTurn, VisionAgent
 from tvpilot.chat import ChatBusyError, ChatSession, RunContext, describe_run
 from tvpilot.devices.base import DeviceError, TVDevice, resolve_app
 from tvpilot.devices.keys import literal_keys
+from tvpilot.devices.simulator import SimulatedTV
 from tvpilot.generate import GenerationError, Style, generate_spec, spec_from_events
 from tvpilot.llm.base import LLMError, ManagedModel
 from tvpilot.llm.config import SETUP_HINT
@@ -49,6 +50,7 @@ from tvpilot.spec.models import GoalStep
 from tvpilot.video.frames import FrameError, FrameSource, encode_jpeg
 from tvpilot.video.shared import LatestFrame
 from tvpilot.web.jobs import Event, Job, JobBody, JobBusyError, JobManager
+from tvpilot.web.logs import LogRegistry, add_log_routes
 
 STATIC_DIR = Path(__file__).parent / "static"
 STREAM_FPS = 8
@@ -78,6 +80,9 @@ class WebState:
     device_lock: threading.Lock = field(default_factory=threading.Lock)
     chat: ChatSession = field(default_factory=ChatSession)
     last_run: RunContext | None = None  # what the assistant knows about the latest run
+    logs: LogRegistry = field(default_factory=LogRegistry)
+    log_dir: Path | None = None  # where log sessions opened in the browser are saved
+    simulator: SimulatedTV | None = None  # with --device sim: offers its debug console
 
 
 class PressRequest(BaseModel):
@@ -123,6 +128,7 @@ def create_app(state: WebState) -> FastAPI:
 
     if state.token:
         _require_token(app, state.token)
+    _revalidate_page(app)
 
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:
@@ -146,6 +152,7 @@ def create_app(state: WebState) -> FastAPI:
     _add_job_routes(app, state)
     _add_recording_routes(app, state)
     _add_chat_routes(app, state)
+    add_log_routes(app, state)
     return app
 
 
@@ -415,6 +422,18 @@ def _require_token(app: FastAPI, token: str) -> None:
         return response
 
 
+def _revalidate_page(app: FastAPI) -> None:
+    """Make browsers check the page and its scripts on every load, so an upgrade shows at once
+    (without this they may keep using a cached app.js)."""
+
+    @app.middleware("http")
+    async def no_stale_page(request: Request, call_next: Callable[..., Any]) -> Response:
+        response: Response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 def _frame_jpeg(state: WebState, *, live: bool = False) -> bytes:
     """The screen as JPEG. ``live`` frames may be a few ms old (for the preview stream)."""
     screen = state.screen
@@ -537,6 +556,7 @@ def _run_job(state: WebState, spec: TestSpec) -> JobBody:
                 state.device,
                 agent=agent,
                 screen=state.screen,
+                logs=state.logs.sessions(),
                 on_step=lambda step: publish(_step_event(step)),
                 should_stop=job.stop_requested.is_set,
                 sleep=state.sleep,

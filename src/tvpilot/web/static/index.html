@@ -20,6 +20,7 @@
       <div class="device" id="device" title="Device"></div>
       <div class="status">
         <span id="status-pill" class="pill">Connecting…</span>
+        <button id="lang" class="btn small" type="button" aria-label="Language" lang="zh-TW">中文</button>
         <button id="stop" class="btn danger small" hidden>Stop</button>
       </div>
     </header>
@@ -101,6 +102,7 @@
           <button role="tab" id="tab-run" aria-controls="panel-run" aria-selected="false">Run</button>
           <button role="tab" id="tab-goal" aria-controls="panel-goal" aria-selected="false">Goal</button>
           <button role="tab" id="tab-record" aria-controls="panel-record" aria-selected="false">Record</button>
+          <button role="tab" id="tab-logs" aria-controls="panel-logs" aria-selected="false">Logs</button>
         </div>
 
         <div class="tabpanel chat" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat">
@@ -164,6 +166,78 @@
             <button id="record-start" class="btn danger">Start recording</button>
             <button id="record-stop" class="btn primary" hidden>Stop and write spec</button>
           </div>
+        </div>
+
+        <div class="tabpanel logs" id="panel-logs" role="tabpanel" aria-labelledby="tab-logs" hidden>
+          <div class="log-sessions">
+            <div id="log-session-list" class="log-session-list" role="group" aria-label="Log sessions"></div>
+            <button id="log-connect-toggle" class="btn small" type="button" aria-expanded="false">+ Connect</button>
+          </div>
+
+          <form id="log-connect" class="log-connect" hidden>
+            <div class="field-grid">
+              <label for="log-type">Type</label>
+              <select id="log-type">
+                <option value="serial">Serial (UART)</option>
+                <option value="telnet">Telnet</option>
+                <option value="ssh">SSH</option>
+                <option value="sim" hidden>Simulator console</option>
+              </select>
+
+              <label for="log-port" data-for="serial">Port</label>
+              <input id="log-port" data-for="serial" type="text" list="log-ports" placeholder="/dev/ttyUSB0 or COM3" autocomplete="off" />
+              <datalist id="log-ports"></datalist>
+              <label for="log-baud" data-for="serial">Baud</label>
+              <select id="log-baud" data-for="serial">
+                <option>9600</option>
+                <option>57600</option>
+                <option selected>115200</option>
+                <option>230400</option>
+                <option>460800</option>
+                <option>921600</option>
+                <option>1500000</option>
+              </select>
+
+              <label for="log-host" data-for="telnet ssh">Host</label>
+              <input id="log-host" data-for="telnet ssh" type="text" placeholder="192.168.1.20" autocomplete="off" />
+              <label for="log-tcp-port" data-for="telnet ssh">Port</label>
+              <input id="log-tcp-port" data-for="telnet ssh" type="number" min="1" max="65535" placeholder="23" />
+              <label for="log-user" data-for="ssh">User</label>
+              <input id="log-user" data-for="ssh" type="text" placeholder="root" autocomplete="off" />
+              <label for="log-password" data-for="ssh">Password</label>
+              <input id="log-password" data-for="ssh" type="password" placeholder="empty: use SSH keys" autocomplete="off" />
+              <label for="log-command" data-for="ssh">Command</label>
+              <input id="log-command" data-for="ssh" type="text" placeholder="empty: open a shell (e.g. logcat, dmesg -w)" autocomplete="off" />
+
+              <label for="log-name">Name <span class="muted">(optional)</span></label>
+              <input id="log-name" type="text" placeholder="UART DUT1" autocomplete="off" />
+            </div>
+            <label class="inline" data-for="ssh"><input id="log-hostkey" type="checkbox" /> Trust a host key not in known_hosts</label>
+            <p class="muted small" data-for="telnet">Roku developer builds also print debug output on port 8085.</p>
+            <div class="actions">
+              <button id="log-connect-cancel" class="btn" type="button">Cancel</button>
+              <button class="btn primary" type="submit">Connect</button>
+            </div>
+          </form>
+
+          <div class="log-toolbar">
+            <label for="log-filter" class="sr-only">Filter lines</label>
+            <input id="log-filter" type="text" placeholder="Filter (text or /regex/)" autocomplete="off" />
+            <label class="inline" title="Show when each line arrived"><input id="log-times" type="checkbox" checked /> Time</label>
+            <button id="log-pause" class="btn small" type="button" aria-pressed="false">Pause</button>
+            <button id="log-clear" class="btn small" type="button">Clear</button>
+            <a id="log-download" class="btn small" href="#" download>Download</a>
+            <button id="log-close" class="btn small danger" type="button">Disconnect</button>
+          </div>
+          <div id="log-status" class="log-status muted"></div>
+          <div id="log-view" class="log-view" role="log" aria-live="off" tabindex="0">
+            <div class="log-empty muted">Connect a serial port, Telnet, or SSH console to see its log here.</div>
+          </div>
+          <form id="log-send" class="log-send">
+            <label for="log-input" class="sr-only">Command</label>
+            <input id="log-input" type="text" placeholder="Send a command (↑ for history)" autocomplete="off" spellcheck="false" />
+            <button class="btn" type="submit">Send</button>
+          </form>
         </div>
 
         <div class="activity">

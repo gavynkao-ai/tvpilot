@@ -19,6 +19,8 @@ def spec_to_dict(spec: TestSpec) -> dict[str, Any]:
     data: dict[str, Any] = {"name": spec.name}
     if spec.description:
         data["description"] = spec.description
+    if spec.fail_on_log:
+        data["fail_on_log"] = list(spec.fail_on_log)
     data["steps"] = [step_to_dict(step) for step in spec.steps]
     return data
 

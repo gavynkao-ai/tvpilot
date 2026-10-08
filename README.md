@@ -76,6 +76,8 @@ flowchart LR
   recordings with live progress, in one page: `tvpilot serve`.
 - **Chat**: ask about the screen, have it operate the TV, explain why a run failed, or write and
   edit specs. It proposes one action at a time, and nothing happens until you confirm.
+- **Debug logs**: follow UART (serial), Telnet, and SSH consoles in the web UI or the terminal;
+  every run keeps each step's log lines, and specs can fail on patterns such as kernel panics.
 
 The first supported platform is Roku, through the public
 [External Control Protocol (ECP)](https://developer.roku.com/docs/developer-program/dev-tools/external-control-api.md).
@@ -160,6 +162,8 @@ Opens `http://localhost:8000` with:
 - **Record**: record a session with the remote, then get the generated spec, saved next to your
   other specs and ready to open in the editor.
 - **Chat** with the assistant (below).
+- **Logs**: debug consoles over UART, Telnet, or SSH (see [Debug logs](#debug-logs)).
+- **English or 中文**: switch the page language from the top bar.
 - **Stop** any run or goal; it stops at the next step or agent turn.
 - An HTML **report** for every run.
 
@@ -234,6 +238,51 @@ tvpilot edit spec.yaml "wait for the app to load before checking"
 
 Without an API key (or with `--no-ai`), `record` writes the key-exact spec without checkpoints.
 
+## Debug logs
+
+Follow the TV's debug consoles while you test. Serial ports need `pip install 'tvpilot[serial]'`
+and SSH needs `pip install 'tvpilot[ssh]'`; Telnet needs nothing extra.
+
+| Source | Example |
+|---|---|
+| Serial (UART) | `serial:/dev/ttyUSB0`, `serial:COM3?baud=921600` (default 115200) |
+| Telnet | `telnet://192.168.1.20` (port 23), `telnet://192.168.1.20:8085` |
+| SSH shell | `ssh://root@192.168.1.20` |
+| SSH command | `ssh://root@192.168.1.20?cmd=logcat` (or `dmesg -w`, `tail -f ...`) |
+| Simulator | `sim`, with `--device sim` |
+
+SSH logs in with your keys and agent, or with a password from `TVPILOT_SSH_PASSWORD` (or
+`--ask-password`). Host keys are checked against `~/.ssh/known_hosts`; add `?hostkey=accept` to
+trust a new device.
+
+```bash
+uv run tvpilot logs --ports                                  # list serial ports
+uv run tvpilot logs serial:/dev/ttyUSB0 -o uart.log          # follow until Ctrl+C
+uv run tvpilot logs serial:COM3 ssh://root@dut?cmd=logcat --grep "panic|ANR"
+uv run tvpilot serve -d 192.168.1.20 --log serial:/dev/ttyUSB0 --log-dir logs
+uv run tvpilot run spec.yaml -d 192.168.1.20 --log serial:/dev/ttyUSB0 -r report.html
+```
+
+In the web UI, the **Logs** tab connects any number of sessions (or starts with the ones given
+by `--log`): a live view with timestamps, a filter (text or `/regex/`), errors and warnings
+highlighted, a command line with history, Clear, and Download. Sessions reconnect on their own
+when the TV reboots or a cable is unplugged.
+
+During a run, every step keeps the log lines that arrived while it ran. They appear in the
+HTML report, and the chat assistant reads them when you ask why a run failed. To fail a step on
+a log line, list regular expressions in the spec:
+
+```yaml
+name: Play without crashing
+fail_on_log: ["Kernel panic", "Fatal signal", "ANR in"]
+steps:
+  - launch: MusicBox
+  - press: Play
+```
+
+Try it without hardware: `tvpilot serve -d sim` opens the simulator's console, which prints
+every key and app launch; type `crash` in it to see a failing log check.
+
 ## Test specs
 
 A spec is a YAML file with a name and a list of steps. Each step has one action:
@@ -277,6 +326,7 @@ error: my_test.yaml: invalid spec
 | `tvpilot info -d DEVICE` | Show device information |
 | `tvpilot discover` | Find Roku devices with SSDP |
 | `tvpilot serve -d DEVICE` | Open the web UI |
+| `tvpilot logs SOURCE...` | Follow debug logs from UART, Telnet, or SSH consoles |
 | `tvpilot sim [--port 8060]` | Run the simulated TV as a standalone server |
 
 ## Roadmap

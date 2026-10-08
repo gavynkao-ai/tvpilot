@@ -24,6 +24,7 @@ from tvpilot.spec.runner import RunResult, StepStatus
 MAX_MESSAGES = 20  # messages kept and sent back as context
 MAX_TURNS_IN_CONTEXT = 12  # agent turns from the last run included in the prompt
 STEPS_BEFORE_FAILURE = 2  # screenshots of the steps leading up to a failure that are included
+LOG_LINES_IN_CONTEXT = 40  # debug log lines from the failing step included in the prompt
 MAX_OUTPUT_TOKENS = 8192
 DEFAULT_GOAL_STEPS = 15
 MAX_GOAL_STEPS = 100
@@ -137,6 +138,11 @@ def describe_run(result: RunResult) -> RunContext:
         turns_left = max(0, turns_left - len(step.turns))
     if result.stopped:
         lines.append("The run was stopped by the user.")
+    failed_step = next((s for s in result.steps if s.status is StepStatus.FAILED), None)
+    if failed_step is not None and failed_step.logs:
+        tail = failed_step.logs[-LOG_LINES_IN_CONTEXT:]
+        lines.append(f"Debug log while step {failed_step.index} ran (last {len(tail)} lines):")
+        lines.extend(f"     {line.format(timestamps=False, source=True)}" for line in tail)
 
     screenshots: list[tuple[str, bytes]] = []
     failed = next((s for s in result.steps if s.status is StepStatus.FAILED), None)

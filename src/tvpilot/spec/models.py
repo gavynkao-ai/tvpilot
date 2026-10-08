@@ -13,8 +13,13 @@ optional settings for that action::
       - assert_app: TubeView
       - goal: Open Settings > Display > Picture mode   # vision agent
       - assert_screen: Picture mode options are listed  # vision check
+
+A spec can also fail on debug log lines (``tvpilot run --log ...``)::
+
+    fail_on_log: ["Kernel panic", "FATAL"]   # regular expressions
 """
 
+import re
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal
 
@@ -178,6 +183,22 @@ class TestSpec(BaseModel):
     name: str = Field(min_length=1)
     description: str = ""
     steps: list[Step] = Field(min_length=1)
+    fail_on_log: list[str] = Field(
+        default_factory=list,
+        description="Regular expressions; a step fails if a log line matches one of them.",
+    )
+
+    @field_validator("fail_on_log")
+    @classmethod
+    def _valid_patterns(cls, patterns: list[str]) -> list[str]:
+        for pattern in patterns:
+            if not pattern:
+                raise ValueError("log patterns cannot be empty")
+            try:
+                re.compile(pattern)
+            except re.error as e:
+                raise ValueError(f"invalid regular expression {pattern!r}: {e}") from e
+        return patterns
 
     @property
     def needs_vision(self) -> bool:
