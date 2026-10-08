@@ -29,3 +29,8 @@ reports/
 
 # Private planning notes
 PLAN.md
+
+# Claude Code (local only, never publish)
+CLAUDE.md
+CLAUDE.local.md
+.claude/
