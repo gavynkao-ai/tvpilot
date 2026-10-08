@@ -1,6 +1,6 @@
 # TVPilot
 
-[![CI](https://github.com/gavynkao/tvpilot/actions/workflows/ci.yml/badge.svg)](https://github.com/gavynkao/tvpilot/actions/workflows/ci.yml)
+[![CI](https://github.com/gavynkao-ai/tvpilot/actions/workflows/ci.yml/badge.svg)](https://github.com/gavynkao-ai/tvpilot/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **An LLM vision agent that turns screen recordings into replayable, self-healing Smart TV UI tests.**

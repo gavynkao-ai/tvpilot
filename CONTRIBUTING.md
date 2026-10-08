@@ -5,7 +5,7 @@ Thanks for your interest in TVPilot!
 ## Setup
 
 ```bash
-git clone https://github.com/gavynkao/tvpilot
+git clone https://github.com/gavynkao-ai/tvpilot
 cd tvpilot
 uv sync
 uv run pre-commit install
