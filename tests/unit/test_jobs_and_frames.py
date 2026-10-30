@@ -154,10 +154,22 @@ def test_frame_loop_keeps_its_rate_when_reads_are_slow() -> None:
             time.sleep(0.02)  # like a capture card waiting for the next frame
             return super().capture()
 
-    source = Slow()
-    with LatestFrame(source, fps=25):  # 40 ms per frame, of which reading takes 20
-        time.sleep(0.5)
-    assert source.count >= 10  # waiting a full period after each read would give about 8
+    shared = LatestFrame(Slow(), fps=25)  # 40 ms per frame, of which reading takes 20
+    waits: list[float] = []
+    stop_wait = shared._stop.wait
+
+    def wait(timeout: float | None = None) -> bool:
+        if timeout is not None:
+            waits.append(timeout)
+        return stop_wait(timeout)
+
+    shared._stop.wait = wait  # type: ignore[method-assign]
+    with shared:
+        time.sleep(0.3)
+    # Only the rest of each period is waited, never a full one (counting frames instead would
+    # depend on how busy the machine is).
+    assert waits
+    assert max(waits) < 0.035
 
 
 def test_reader_reports_its_frame_rate() -> None:
