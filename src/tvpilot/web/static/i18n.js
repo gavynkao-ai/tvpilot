@@ -66,6 +66,8 @@ const ZH = {
   Clear: "清除",
   "Run the agent: {goal}": "執行 Agent：{goal}",
   "Run goal": "執行目標",
+  "Open the app {app}": "開啟 App：{app}",
+  "Open app": "開啟 App",
   "Press {keys}": "按下 {keys}",
   Press: "按下",
   "Apply to editor": "套用到編輯器",

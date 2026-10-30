@@ -67,6 +67,7 @@ def test_history_is_sent_and_trimmed() -> None:
             {"type": "goal", "goal": "x", "max_steps": 4},
         ),
         ({"type": "press", "keys": ["home", "ok"]}, {"type": "press", "keys": ["Home", "Select"]}),
+        ({"type": "launch", "app": " YouTube "}, {"type": "launch", "app": "YouTube"}),
     ],
 )
 def test_actions_are_normalized(action: dict[str, Any], expected: dict[str, Any]) -> None:
@@ -93,6 +94,7 @@ def test_spec_action_is_validated_and_dumped() -> None:
         {"type": "press", "keys": ["Teleport"]},
         {"type": "spec", "spec": {"name": "x", "steps": []}},
         {"type": "launch"},
+        {"type": "launch", "app": "x" * 101},
         "not an object",
     ],
 )

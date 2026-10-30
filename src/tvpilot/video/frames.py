@@ -17,6 +17,11 @@ PIXEL_CHANGE_LEVEL = 24  # a signature pixel "changed" if it moved by more than 
 # Fraction of changed signature pixels that counts as a screen change. Small enough to catch an
 # icon swap (a play/pause toggle is ~0.002), large enough to ignore capture and JPEG noise.
 CHANGE_THRESHOLD = 0.001
+# Motion: a fraction of changed signature pixels between frames half a second apart. A paused
+# picture through a capture card changes by 0; playing video by 0.15-0.7, but a film can hold a
+# still shot for 2 s, and an on-screen clock or a fading overlay changes the picture once.
+MOTION_THRESHOLD = 0.005
+MOTION_INTERVAL = 0.5
 # A Roku TV starts redrawing 0.2-0.3 s after a keypress, now and then only after 0.8 s.
 REACT_TIMEOUT = 1.2
 BLANK_THRESHOLD = 12.0  # mean brightness (0-255) below which a frame counts as blank
@@ -159,3 +164,21 @@ def wait_for_stable(
         elif now - still_since >= quiet and not _is_blank_signature(current):
             return frame
         previous = current
+
+
+def watch_motion(
+    source: FrameSource,
+    *,
+    seconds: float,
+    interval: float = MOTION_INTERVAL,
+    sleep: Callable[[float], None] = time.sleep,
+) -> list[float]:
+    """How much the screen changed between frames ``interval`` apart, over ``seconds``."""
+    previous = signature(source.capture())
+    changes = []
+    for _ in range(max(2, round(seconds / interval))):
+        sleep(interval)
+        current = signature(source.capture())
+        changes.append(difference(previous, current))
+        previous = current
+    return changes

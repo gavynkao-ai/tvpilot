@@ -298,3 +298,41 @@ def test_assert_app_waits_for_the_app_to_come_up() -> None:
     result = runner.run(spec)
     assert [step.status for step in result.steps] == [StepStatus.PASSED, StepStatus.FAILED]
     assert now[0] == 1.5 + 5.0  # the second one gave up after its 5 s timeout
+
+
+class Frames:
+    """Plays the given frames in order, then keeps showing the last one."""
+
+    def __init__(self, *colors: str) -> None:
+        self.images = [Image.new("RGB", (64, 36), color) for color in colors]
+
+    def capture(self) -> Image.Image:
+        return self.images.pop(0) if len(self.images) > 1 else self.images[0]
+
+
+@pytest.mark.parametrize(
+    ("frames", "playing"),
+    [
+        (["red", "blue"] * 4, True),
+        (["gray"], False),
+        (["gray", "gray", "white"], False),  # one change, like a clock ticking over
+        (["red", "blue", "blue", "blue", "blue", "green", "green"], True),  # a still shot
+    ],
+)
+def test_assert_playing(frames: list[str], playing: bool) -> None:
+    for expected in (True, False):
+        runner = Runner(FakeDevice(), screen=Frames(*frames), sleep=lambda _: None)
+        step = {"assert_playing": expected}
+        result = runner.run(parse_spec({"name": "s", "steps": [step]})).steps[0]
+        assert (result.status is StepStatus.PASSED) == (expected == playing)
+        if expected != playing:
+            assert result.message.startswith(
+                f"expected video {'playing' if expected else 'paused or still'}, but the picture"
+            )
+            assert "of 6 checks over 3 s" in result.message
+
+
+def test_assert_playing_needs_a_screen() -> None:
+    runner = Runner(FakeDevice(), sleep=lambda _: None)
+    result = runner.run(parse_spec({"name": "s", "steps": [{"assert_playing": True}]}))
+    assert result.steps[0].message == "assert_playing needs a screen source"

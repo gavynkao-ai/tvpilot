@@ -351,6 +351,8 @@ steps:
   - goal: Open Settings > Display > Picture mode and select Movie   # vision agent
     max_steps: 12             # optional: agent turn limit (default 15)
   - assert_screen: The picture mode is set to Movie                 # vision check
+  - assert_playing: true      # video is moving; false = paused or frozen (needs a screen,
+                              # no model: watches for motion for `seconds`, default 3)
 ```
 
 Invalid specs fail fast with step-numbered errors:

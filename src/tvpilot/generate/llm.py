@@ -34,8 +34,11 @@ exactly one action key, plus optional "name" (a short label):
   {"assert_app": "app name or id"}    the app in the foreground ("home" for the home screen)
   {"goal": "what to achieve"}         a vision agent navigates; optional "max_steps": int
   {"assert_screen": "statement"}      a vision model checks the statement against the screen
+  {"assert_playing": true|false}      video is playing (true) or paused/frozen (false), judged by
+                                      watching the screen for motion; optional "seconds"
 KEY is one of: Home, Back, Select, Up, Down, Left, Right, Play, Rev, Fwd, InstantReplay, Info,
-Search, Enter, Backspace, VolumeUp, VolumeDown, VolumeMute."""
+Search, Enter, Backspace, VolumeUp, VolumeDown, VolumeMute. Play toggles between playing and
+paused: pressing it while video plays pauses it."""
 
 GENERATE_SYSTEM = f"""\
 You turn a recording of someone operating a TV into an automated test spec.
@@ -98,6 +101,7 @@ _STEP_SCHEMA: dict[str, Any] = {
         _step_variant("assert_app", "string", timeout="number"),
         _step_variant("goal", "string", max_steps="integer"),
         _step_variant("assert_screen", "string"),
+        _step_variant("assert_playing", "boolean", seconds="number"),
     ]
 }
 SPEC_SCHEMA: dict[str, Any] = {

@@ -13,6 +13,7 @@ optional settings for that action::
       - assert_app: TubeView
       - goal: Open Settings > Display > Picture mode   # vision agent
       - assert_screen: Picture mode options are listed  # vision check
+      - assert_playing: true   # video is moving (watches the screen; no model)
 
 A spec can also fail on debug log lines (``tvpilot run --log ...``)::
 
@@ -139,6 +140,17 @@ class AssertScreenStep(_Step):
         return f"assert screen: {self.assert_screen}"
 
 
+class AssertPlayingStep(_Step):
+    """Check whether video is playing by watching the screen for motion (no model needed)."""
+
+    action: ClassVar[str] = "assert_playing"
+    assert_playing: bool = Field(description="true: video is playing; false: paused or frozen.")
+    seconds: float = Field(default=3.0, ge=1, le=30, description="How long to watch the screen.")
+
+    def describe(self) -> str:
+        return "assert video is " + ("playing" if self.assert_playing else "paused or still")
+
+
 STEP_TYPES: tuple[type[_Step], ...] = (
     PressStep,
     WaitStep,
@@ -147,6 +159,7 @@ STEP_TYPES: tuple[type[_Step], ...] = (
     AssertAppStep,
     GoalStep,
     AssertScreenStep,
+    AssertPlayingStep,
 )
 VISION_STEP_TYPES = (GoalStep, AssertScreenStep)
 ACTIONS = tuple(step.action for step in STEP_TYPES)
@@ -169,7 +182,8 @@ Step = Annotated[
     | Annotated[TypeStep, Tag("type")]
     | Annotated[AssertAppStep, Tag("assert_app")]
     | Annotated[GoalStep, Tag("goal")]
-    | Annotated[AssertScreenStep, Tag("assert_screen")],
+    | Annotated[AssertScreenStep, Tag("assert_screen")]
+    | Annotated[AssertPlayingStep, Tag("assert_playing")],
     Discriminator(
         _step_action,
         custom_error_type="invalid_step",

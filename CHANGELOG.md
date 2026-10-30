@@ -34,6 +34,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   one form per step type, so schema-constrained models such as Gemini no longer fill in fields
   of other step types or put two actions in one step. When the chat drops an invalid proposal,
   it says why.
+- Models are told that Play toggles between playing and paused; a chat-written playback test
+  used to press Play right after starting a video and then expect it to be playing.
+- When keys did not change the screen, the agent is told which keys they were and that pressing
+  them again will not help. Flash-Lite used to press Up four times at the top of a menu.
 - The chat writes checkpoints that hold on every run (the state, such as "a movie is paused",
   rather than a title or a playback time that changes between runs).
 
@@ -51,6 +55,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `assert_playing: true|false` checks whether video is playing, paused, or frozen by watching
+  the screen for motion for `seconds` (default 3). It needs a screen but no model, so it costs
+  no tokens, and it catches what one screenshot cannot (a paused player looks like a playing
+  one). On a TCL Roku TV it told playing, paused, and resumed video apart every time.
+- The chat can open an app directly ("open YouTube" proposes a launch), instead of having the
+  agent find the app's tile on screen.
 - Issue detection: upload a video or image of a known problem (or use the live screen) as a
   pattern; while watching, every screen is compared with the patterns using OpenCV, and a match
   becomes an issue with the screenshot, the matched sample, and the debug log around it, shown

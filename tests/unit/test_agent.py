@@ -109,7 +109,9 @@ def test_stops_when_screen_stops_changing(tv: SimulatedTV, roku: RokuDevice) -> 
     result = agent.achieve("x")
     assert not result.success
     assert result.message == "the screen stopped changing for 2 turns"
-    assert "did not change" in model.calls[1].prompt
+    assert (
+        "did not change after your last keys (Left). Pressing them again" in model.calls[1].prompt
+    )
 
 
 def test_token_budget(tv: SimulatedTV, roku: RokuDevice) -> None:

@@ -2,8 +2,9 @@
 
 Each question is sent with the current screenshot, the spec in the editor, a summary of the last
 run (with the screenshot where it failed), and recent messages. The model answers in text and may
-propose one action (run a goal, press keys, or a new version of the spec). Proposals are only
-returned to the caller; nothing touches the TV or a file until the user confirms.
+propose one action (open an app, run a goal, press keys, or a new version of the spec).
+Proposals are only returned to the caller; nothing touches the TV or a file until the user
+confirms.
 """
 
 import json
@@ -28,8 +29,9 @@ LOG_LINES_IN_CONTEXT = 40  # debug log lines from the failing step included in t
 MAX_OUTPUT_TOKENS = 8192
 DEFAULT_GOAL_STEPS = 15
 MAX_GOAL_STEPS = 100
+MAX_APP_NAME = 100
 
-ActionType = Literal["goal", "press", "spec"]
+ActionType = Literal["launch", "goal", "press", "spec"]
 
 SYSTEM = f"""\
 You are the assistant in TVPilot, a tool for testing TV user interfaces. You chat with a QA \
@@ -37,6 +39,7 @@ engineer. Each message comes with a screenshot of the TV screen right now, and w
 test spec open in their editor and the result of their last run.
 
 You may propose at most one action per reply. Nothing happens until the user confirms it.
+- "launch": open an installed app directly, by name or ID in "app" (fast and reliable).
 - "goal": a vision agent navigates the TV until the goal is visible. Use it for anything that \
 needs several keys or looking at the screen. Give "goal" and optionally "max_steps".
 - "press": up to {MAX_KEYS_PER_TURN} remote keys in "keys", for simple direct requests such as \
@@ -48,9 +51,9 @@ editor. Also give "summary": one sentence saying what it does or what changed.
 {STEP_FORMS}
 
 Choosing the action:
-- The user wants something done on the TV now ("open X", "start playing", "go to Settings", \
-in any language) -> "goal", or "press" if one or two obvious keys do it. Do not answer that \
-with a spec.
+- The user wants to open an app ("open YouTube", in any language) -> "launch".
+- The user wants something else done on the TV now ("start playing", "go to Settings", in any \
+language) -> "goal", or "press" if one or two obvious keys do it. Do not answer that with a spec.
 - The user asks for a test or spec, or a change to the spec in the editor -> "spec".
 - A question -> "none".
 
@@ -64,7 +67,9 @@ see yet, one goal per sub-task.
 - A checkpoint must hold on every run. Content changes between runs (titles, artwork, \
 recommendations, playback time), so check the state, such as "a movie is paused and its \
 playback bar is showing", and name a title only if the user asked for that title. Check what \
-the user cares about: after pausing, check that playback is paused.
+the user cares about: after pausing, check that playback is paused. Whether video is \
+playing, paused, or frozen is checked with assert_playing, not assert_screen: one screenshot \
+cannot show motion.
 
 Common reasons TV tests fail, to check first when explaining a failure:
 - A wait after opening an app or a page is too short: keys sent while it loads are ignored, so \
@@ -89,7 +94,8 @@ CHAT_SCHEMA: dict[str, Any] = {
         "action": {
             "type": "object",
             "properties": {
-                "type": {"type": "string", "enum": ["none", "goal", "press", "spec"]},
+                "type": {"type": "string", "enum": ["none", "launch", "goal", "press", "spec"]},
+                "app": {"type": "string"},
                 "goal": {"type": "string"},
                 "max_steps": {"type": "integer"},
                 "keys": {"type": "array", "items": {"type": "string", "enum": list(AGENT_KEYS)}},
@@ -254,6 +260,11 @@ def _validate_action(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         raise ValueError("action must be an object")
     kind = raw.get("type")
+    if kind == "launch":
+        app = str(raw.get("app") or "").strip()
+        if not app or len(app) > MAX_APP_NAME:
+            raise ValueError("a launch action needs the app's name or ID")
+        return {"type": "launch", "app": app}  # the device resolves it when confirmed
     if kind == "goal":
         goal = str(raw.get("goal") or "").strip()
         if not goal:

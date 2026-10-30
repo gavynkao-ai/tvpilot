@@ -15,6 +15,7 @@ from tvpilot.llm.base import Usage
 from tvpilot.logs.session import LineKind, LogLine, LogSession
 from tvpilot.spec.models import (
     AssertAppStep,
+    AssertPlayingStep,
     AssertScreenStep,
     GoalStep,
     LaunchStep,
@@ -25,11 +26,13 @@ from tvpilot.spec.models import (
     WaitStep,
 )
 from tvpilot.video.frames import (
+    MOTION_THRESHOLD,
     FrameError,
     FrameSource,
     encode_jpeg,
     signature,
     wait_for_stable,
+    watch_motion,
 )
 
 REPORT_IMAGE_WIDTH = 640
@@ -41,6 +44,7 @@ SETTLE_QUIET = 0.8  # a Roku TV pauses up to ~0.6 s while drawing a page
 SIM_SETTLE_QUIET = 0.0  # the simulator draws each screen at once
 HOME = "home"  # ``assert_app: home`` expects the home screen
 APP_POLL_INTERVAL = 0.5
+MIN_MOVING_CHECKS = 2  # video counts as playing when it moved in at least this many checks
 SETTLE_INTERVAL = 0.2
 
 
@@ -247,24 +251,42 @@ class Runner:
             self.device.type_text(step.type)
         elif isinstance(step, AssertAppStep):
             self._assert_app(step)
-        elif isinstance(step, GoalStep):
-            outcome = self._require_agent().achieve(step.goal, max_steps=step.max_steps)
-            if not outcome.success:
-                raise StepFailed(outcome.message, outcome)
-            return outcome
-        elif isinstance(step, AssertScreenStep):
-            outcome = self._require_agent().check(step.assert_screen)
-            if not outcome.success:
-                raise StepFailed(outcome.message, outcome)
-            return outcome
+        elif isinstance(step, GoalStep | AssertScreenStep):
+            return self._ask_agent(step)
+        elif isinstance(step, AssertPlayingStep):
+            self._assert_playing(step)
         else:
             assert_never(step)
         return None
+
+    def _ask_agent(self, step: GoalStep | AssertScreenStep) -> AgentResult:
+        agent = self._require_agent()
+        if isinstance(step, GoalStep):
+            outcome = agent.achieve(step.goal, max_steps=step.max_steps)
+        else:
+            outcome = agent.check(step.assert_screen)
+        if not outcome.success:
+            raise StepFailed(outcome.message, outcome)
+        return outcome
 
     def _require_agent(self) -> VisionAgent:
         if self.agent is None:
             raise StepFailed("this step needs a vision model and a screen source")
         return self.agent
+
+    def _assert_playing(self, step: AssertPlayingStep) -> None:
+        if self.screen is None:
+            raise StepFailed("assert_playing needs a screen source")
+        changes = watch_motion(self.screen, seconds=step.seconds, sleep=self._sleep)
+        moving = sum(change >= MOTION_THRESHOLD for change in changes)
+        playing = moving >= MIN_MOVING_CHECKS
+        if playing != step.assert_playing:
+            expected = "playing" if step.assert_playing else "paused or still"
+            seen = "moving" if playing else "still"
+            raise StepFailed(
+                f"expected video {expected}, but the picture was {seen}: it moved in {moving} "
+                f"of {len(changes)} checks over {step.seconds:g} s"
+            )
 
     def _assert_app(self, step: AssertAppStep) -> None:
         """Check the foreground app, asking again until it matches or the timeout passes."""

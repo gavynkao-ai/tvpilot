@@ -284,7 +284,16 @@ def test_wait_inside_a_grouped_step_goes_after_it() -> None:
 
 def test_spec_schema_offers_one_form_per_step_type() -> None:
     """Each step form lists only its own fields, so a constrained model cannot mix actions."""
-    actions = {"press", "wait", "type", "launch", "assert_app", "goal", "assert_screen"}
+    actions = {
+        "press",
+        "wait",
+        "type",
+        "launch",
+        "assert_app",
+        "goal",
+        "assert_screen",
+        "assert_playing",
+    }
     forms = SPEC_SCHEMA["properties"]["steps"]["items"]["anyOf"]
     assert {form["required"][0] for form in forms} == actions
     for form in forms:

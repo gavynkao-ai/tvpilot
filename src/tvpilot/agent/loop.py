@@ -80,6 +80,7 @@ class _Navigation:
     unchanged: int = 0  # consecutive turns where keys did not change the screen
     previous: Image.Image | None = None  # signature of the last screen acted on
     pressed_last: bool = False
+    last_keys: tuple[str, ...] = ()  # the keys pressed in the last turn
 
 
 class VisionAgent:
@@ -133,7 +134,12 @@ class VisionAgent:
             and difference(state.previous, current) < CHANGE_THRESHOLD
         ):
             state.unchanged += 1
-            notes.append("The screen did not change after your last keys.")
+            keys = ", ".join(state.last_keys)
+            notes.append(
+                f"The screen did not change after your last keys ({keys}). Pressing them again "
+                "will not help: the focus may not be where you think. Find the highlighted item "
+                "again, then choose different keys."
+            )
             if state.unchanged >= s.max_unchanged:
                 return False, f"the screen stopped changing for {state.unchanged} turns"
         else:
@@ -172,6 +178,7 @@ class VisionAgent:
         state.history.append(f"{index}. saw: {action.observation} | did: {action.summary()}")
         state.previous = current
         state.pressed_last = action.action == "press"
+        state.last_keys = tuple(action.keys) if state.pressed_last else ()
         return None
 
     def _perform(self, action: AgentAction) -> None:

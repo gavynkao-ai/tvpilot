@@ -463,7 +463,10 @@ function actionCard(action) {
     buttons.append(button);
   };
 
-  if (action.type === "goal") {
+  if (action.type === "launch") {
+    card.append(el("div", { class: "what", text: t("Open the app {app}", { app: action.app }) }));
+    confirm(t("Open app"), () => post("/api/launch", { app: action.app }));
+  } else if (action.type === "goal") {
     card.append(el("div", { class: "what", text: t("Run the agent: {goal}", { goal: action.goal }) }));
     confirm(t("Run goal"), () => post("/api/goal", { text: action.goal, max_steps: action.max_steps }));
   } else if (action.type === "press") {
