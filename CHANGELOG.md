@@ -30,6 +30,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     agent waits at most 3 s instead of 5 s, which is what each turn costs while video plays.
   - When the model asks for more than 5 keys in one turn, the agent presses the first 5
     instead of failing the goal.
+- Specs written by a model (chat, generation) are valid far more often: the JSON schema offers
+  one form per step type, so schema-constrained models such as Gemini no longer fill in fields
+  of other step types or put two actions in one step. When the chat drops an invalid proposal,
+  it says why.
+- The chat writes checkpoints that hold on every run (the state, such as "a movie is paused",
+  rather than a title or a playback time that changes between runs).
 
 ### Changed
 

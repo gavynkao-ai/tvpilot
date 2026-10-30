@@ -100,7 +100,7 @@ def test_invalid_action_is_retried_then_dropped(bad: Any) -> None:
     model = ScriptedModel([{"reply": "Sure.", "action": bad}] * 2)
     answer = ChatSession().ask(model, "do it")
     assert answer.action is None
-    assert "(The proposed action was invalid and was dropped.)" in answer.text
+    assert "(The proposed action was invalid and was dropped: " in answer.text
     assert "Your previous answer was rejected" in model.calls[1].prompt
 
 

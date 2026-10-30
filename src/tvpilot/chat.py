@@ -61,6 +61,10 @@ see yet, one goal per sub-task.
 - Add a wait of about 2 seconds after opening an app.
 - After each milestone add an assert_screen that names text visible on that screen, for example \
 "Settings > Display > Picture mode is open and Current shows Movie".
+- A checkpoint must hold on every run. Content changes between runs (titles, artwork, \
+recommendations, playback time), so check the state, such as "a movie is paused and its \
+playback bar is showing", and name a title only if the user asked for that title. Check what \
+the user cares about: after pausing, check that playback is paused.
 
 Common reasons TV tests fail, to check first when explaining a failure:
 - A wait after opening an app or a page is too short: keys sent while it loads are ignored, so \
@@ -238,7 +242,7 @@ def _ask(model: VisionModel, prompt: str, images: Sequence[bytes]) -> ChatReply:
         return ChatReply(text, action, usage)
     if text:  # a usable answer whose proposed action was invalid: keep the answer
         return ChatReply(
-            f"{text}\n\n(The proposed action was invalid and was dropped.)", None, usage
+            f"{text}\n\n(The proposed action was invalid and was dropped: {error})", None, usage
         )
     raise LLMError(f"the model did not give a usable reply: {error}")
 

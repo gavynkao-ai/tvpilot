@@ -13,7 +13,7 @@ from tvpilot.generate import (
     spec_from_events,
 )
 from tvpilot.generate.from_keys import describe_keys
-from tvpilot.generate.llm import apply_waits
+from tvpilot.generate.llm import SPEC_SCHEMA, apply_waits
 from tvpilot.llm import ScriptedModel
 from tvpilot.record import FrameRecord, KeyEvent, Recorder, Recording
 from tvpilot.spec import dump_spec, load_spec, parse_spec
@@ -280,3 +280,14 @@ def test_wait_inside_a_grouped_step_goes_after_it() -> None:
     draft = parse_spec({"name": "d", "steps": [{"press": "Down"}, {"wait": 3}, {"press": "Down"}]})
     model_spec = parse_spec({"name": "m", "steps": [{"press": "Down", "repeat": 2}]})
     assert [s.label() for s in apply_waits(model_spec, draft).steps] == ["press Down x2", "wait 3s"]
+
+
+def test_spec_schema_offers_one_form_per_step_type() -> None:
+    """Each step form lists only its own fields, so a constrained model cannot mix actions."""
+    actions = {"press", "wait", "type", "launch", "assert_app", "goal", "assert_screen"}
+    forms = SPEC_SCHEMA["properties"]["steps"]["items"]["anyOf"]
+    assert {form["required"][0] for form in forms} == actions
+    for form in forms:
+        (action,) = form["required"]
+        assert set(form["properties"]) & actions == {action}
+        assert "name" in form["properties"]

@@ -77,25 +77,35 @@ Apply the instruction and change nothing else.
 
 Reply with the complete updated spec as a single JSON object only."""
 
-_STEP_PROPERTIES: dict[str, Any] = {
-    "name": {"type": "string"},
-    "press": {"type": "string"},
-    "repeat": {"type": "integer"},
-    "interval": {"type": "number"},
-    "wait": {"type": "number"},
-    "type": {"type": "string"},
-    "launch": {"type": "string"},
-    "assert_app": {"type": "string"},
-    "goal": {"type": "string"},
-    "max_steps": {"type": "integer"},
-    "assert_screen": {"type": "string"},
+
+def _step_variant(action: str, kind: str, **options: str) -> dict[str, Any]:
+    properties = {action: {"type": kind}, **{key: {"type": t} for key, t in options.items()}}
+    return {
+        "type": "object",
+        "properties": {**properties, "name": {"type": "string"}},
+        "required": [action],
+    }
+
+
+# One variant per step type: with a single object listing every field, schema-constrained
+# models fill in fields of other step types (a "max_steps" on a press, a second action).
+_STEP_SCHEMA: dict[str, Any] = {
+    "anyOf": [
+        _step_variant("press", "string", repeat="integer", interval="number"),
+        _step_variant("wait", "number"),
+        _step_variant("type", "string"),
+        _step_variant("launch", "string"),
+        _step_variant("assert_app", "string", timeout="number"),
+        _step_variant("goal", "string", max_steps="integer"),
+        _step_variant("assert_screen", "string"),
+    ]
 }
 SPEC_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "name": {"type": "string"},
         "description": {"type": "string"},
-        "steps": {"type": "array", "items": {"type": "object", "properties": _STEP_PROPERTIES}},
+        "steps": {"type": "array", "items": _STEP_SCHEMA},
     },
     "required": ["name", "steps"],
 }
