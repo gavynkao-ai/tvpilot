@@ -20,7 +20,7 @@ from typing import Any
 
 from PIL import Image
 
-from tvpilot.issues.features import FeatureError, Signature, signature, similarity
+from tvpilot.issues.features import FeatureError, Signature, _cv2, signature, similarity
 
 DEFAULT_THRESHOLD = 0.9
 DEFAULT_MIN_HITS = 2  # consecutive matching frames before an issue is raised
@@ -214,10 +214,7 @@ class PatternStore:
 
 def distinct_frames(video: Path, *, fps: float = SAMPLE_FPS) -> list[Image.Image]:
     """The visibly different frames of a video, at most :data:`MAX_FRAMES`, evenly thinned."""
-    try:
-        import cv2  # noqa: PLC0415 - optional dependency
-    except ImportError as e:
-        raise FeatureError("issue detection needs OpenCV: pip install 'tvpilot[capture]'") from e
+    cv2 = _cv2()
     capture: Any = cv2.VideoCapture(str(video))
     if not capture.isOpened():
         raise PatternError(f"cannot open {video.name}: not a video OpenCV can read")

@@ -286,3 +286,84 @@ def test_chat_uses_the_settings_from_the_page(client: TestClient, state: WebStat
     reply = client.post("/api/chat", json={"message": "hi"})
     assert reply.status_code == 200, reply.text
     assert reply.json()["reply"] == "Hello!"
+
+
+# --- model list --------------------------------------------------------------------------------
+
+
+def test_screen_models_drops_models_that_cannot_read_screens() -> None:
+    from tvpilot.llm.config import screen_models  # noqa: PLC0415
+
+    ids = [
+        "gemini-3.10-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.9-flash",
+        "gemini-2.5-flash-preview-tts",
+        "gemini-2.5-flash-native-audio-latest",
+        "gemini-3.1-flash-image",
+        "gemini-3.1-flash-live-preview",
+        "text-embedding-004",
+        "imagen-4.0-generate-001",
+        "gpt-4o",
+        "gpt-4o-realtime-preview",
+        "whisper-1",
+        "lyria-3.5",
+        "nano-banana-pro-preview",
+        "gemini-3.5-flash-lite",
+        "",
+    ]
+    assert screen_models(ids) == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.9-flash",
+        "gemini-3.10-flash",
+        "gpt-4o",
+    ]
+
+
+def test_model_list_uses_the_key_in_use(client: TestClient, state: WebState) -> None:
+    seen: list[ModelSettings] = []
+
+    def listing(value: ModelSettings) -> list[str]:
+        seen.append(value)
+        return ["vision-1", "vision-2"]
+
+    state.list_models = listing
+    assert client.post("/api/settings/model/list", json=body()).json() == {
+        "models": ["vision-1", "vision-2"],
+        "current": None,
+    }
+    assert seen[0].api_key == KEY
+    client.put("/api/settings/model", json=body(model="vision-2"))
+    again = client.post("/api/settings/model/list", json=body(api_key=None)).json()
+    assert again["current"] == "vision-2"
+    assert seen[1].api_key == KEY  # the key in use, never sent back
+    other = client.post("/api/settings/model/list", json=body(base_url="https://x/v1", api_key=""))
+    assert other.status_code == 400
+
+
+def test_model_list_errors(client: TestClient, state: WebState) -> None:
+    def failing(_: ModelSettings) -> list[str]:
+        raise LLMError("the model API rejected the API key (HTTP 401)")
+
+    state.list_models = failing
+    response = client.post("/api/settings/model/list", json=body())
+    assert response.status_code == 502
+    assert "rejected" in response.json()["detail"]
+    assert KEY not in response.text
+
+
+def test_fetch_models_closes_the_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tvpilot.llm import config  # noqa: PLC0415
+
+    closed: list[bool] = []
+
+    class Fake:
+        def list_models(self) -> list[str]:
+            return ["b-model", "a-model", "some-tts"]
+
+        def close(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(config, "build_model", lambda _: Fake())
+    assert config.fetch_models(settings()) == ["a-model", "b-model"]
+    assert closed == [True]

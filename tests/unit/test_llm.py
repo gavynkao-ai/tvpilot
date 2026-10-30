@@ -187,3 +187,39 @@ def test_scripted_model_replays_and_records() -> None:
 
 def test_usage_arithmetic() -> None:
     assert (Usage(1, 2) + Usage(10, 20)).total == 33
+
+
+def listing_model(response: httpx.Response | Exception) -> tuple[OpenAICompatModel, list[Any]]:
+    seen: list[Any] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    client = httpx.Client(base_url="https://llm.test/v1/", transport=httpx.MockTransport(handler))
+    return OpenAICompatModel(base_url="unused", model="m", api_key="k", client=client), seen
+
+
+def test_list_models() -> None:
+    listing = {"data": [{"id": "models/gemini-3.5-flash"}, {"id": "gpt-4o"}]}
+    model, requests = listing_model(httpx.Response(200, json=listing))
+    assert model.list_models() == ["gemini-3.5-flash", "gpt-4o"]
+    assert requests[0].method == "GET"
+    assert requests[0].url.path == "/v1/models"
+
+
+@pytest.mark.parametrize(
+    ("response", "message"),
+    [
+        (httpx.Response(401, json={}), "rejected the API key"),
+        (httpx.Response(500, json={"error": {"message": "down"}}), "HTTP 500: down"),
+        (httpx.Response(200, json={"models": []}), "unexpected model list"),
+        (httpx.ConnectError("no route"), "cannot reach"),
+    ],
+)
+def test_list_models_errors(response: httpx.Response | Exception, message: str) -> None:
+    model, _ = listing_model(response)
+    with pytest.raises(LLMError, match=message):
+        model.list_models()

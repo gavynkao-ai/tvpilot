@@ -88,6 +88,22 @@ class OpenAICompatModel:
             Usage(int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0))),
         )
 
+    def list_models(self) -> list[str]:
+        """The model ids the provider offers (``GET /models``), without any ``models/`` prefix."""
+        try:
+            response = self._client.get("models")
+        except httpx.HTTPError as e:
+            raise LLMError(f"cannot reach the model API: {e}") from e
+        if response.status_code in AUTH_STATUSES:
+            raise LLMError(f"the model API rejected the API key (HTTP {response.status_code})")
+        if response.is_error:
+            raise LLMError(f"HTTP {response.status_code}: {_error_message(response)}")
+        try:
+            entries = response.json()["data"]
+            return [str(entry["id"]).removeprefix("models/") for entry in entries]
+        except (ValueError, KeyError, TypeError) as e:
+            raise LLMError("the model API returned an unexpected model list") from e
+
     def _post(self, body: dict[str, Any]) -> dict[str, Any]:
         for attempt in range(self.max_retries + 1):
             last_attempt = attempt == self.max_retries

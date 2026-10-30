@@ -5,9 +5,10 @@ from tvpilot.devices import App, DeviceError, RokuDevice
 from tvpilot.devices.simulator import Screen, SimulatedTV
 
 
-def _device_with(handler: httpx.MockTransport) -> RokuDevice:
+def _device_with(handler: httpx.MockTransport, *, pauses: list[float] | None = None) -> RokuDevice:
     client = httpx.Client(base_url="http://roku.test:8060", transport=handler)
-    return RokuDevice("roku.test", client=client)
+    waits = pauses if pauses is not None else []
+    return RokuDevice("roku.test", client=client, sleep=waits.append)
 
 
 def test_info(roku: RokuDevice) -> None:
@@ -57,11 +58,60 @@ def test_unreachable_device() -> None:
     def refuse(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused", request=request)
 
+    pauses: list[float] = []
     with (
-        _device_with(httpx.MockTransport(refuse)) as device,
+        _device_with(httpx.MockTransport(refuse), pauses=pauses) as device,
         pytest.raises(DeviceError, match=r"cannot reach Roku at http://roku\.test:8060"),
     ):
         device.info()
+    assert pauses == [0.5, 1.0, 2.0, 4.0]
+
+
+def test_busy_tv_is_tried_again() -> None:
+    """A Roku TV reloading its home screen refuses connections for a moment."""
+    sent: list[str] = []
+
+    def busy_twice(request: httpx.Request) -> httpx.Response:
+        if len(sent) < 2:
+            sent.append("refused")
+            raise httpx.ConnectTimeout("timed out", request=request)
+        sent.append(request.url.path)
+        return httpx.Response(200)
+
+    pauses: list[float] = []
+    with _device_with(httpx.MockTransport(busy_twice), pauses=pauses) as device:
+        device.press("Down")
+    assert sent == ["refused", "refused", "/keypress/Down"]
+    assert pauses == [0.5, 1.0]
+
+
+def test_keypress_without_answer_is_not_sent_twice() -> None:
+    """The TV may have acted on a keypress whose answer timed out: resending could move twice."""
+    sent: list[str] = []
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        sent.append(request.method)
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    with _device_with(httpx.MockTransport(slow)) as device:
+        with pytest.raises(DeviceError):
+            device.press("Down")
+        assert sent == ["POST"]
+        with pytest.raises(DeviceError):
+            device.active_app()  # a query is safe to repeat
+        assert sent == ["POST"] + ["GET"] * 5
+
+
+def test_home_screen_channel_is_not_an_app() -> None:
+    def home(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b'<active-app><app id="562859" type="home" version="14.10.5" '
+            b'ui-location="home">Roku Dynamic Menu</app></active-app>',
+        )
+
+    with _device_with(httpx.MockTransport(home)) as device:
+        assert device.active_app() is None
 
 
 def test_invalid_xml() -> None:

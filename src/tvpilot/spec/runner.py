@@ -7,8 +7,10 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import assert_never
 
+from PIL import Image
+
 from tvpilot.agent.loop import AgentResult, AgentTurn, VisionAgent
-from tvpilot.devices.base import DeviceError, TVDevice, resolve_app
+from tvpilot.devices.base import App, DeviceError, TVDevice, resolve_app
 from tvpilot.llm.base import Usage
 from tvpilot.logs.session import LineKind, LogLine, LogSession
 from tvpilot.spec.models import (
@@ -22,10 +24,24 @@ from tvpilot.spec.models import (
     TypeStep,
     WaitStep,
 )
-from tvpilot.video.frames import FrameError, FrameSource, encode_jpeg
+from tvpilot.video.frames import (
+    FrameError,
+    FrameSource,
+    encode_jpeg,
+    signature,
+    wait_for_stable,
+)
 
 REPORT_IMAGE_WIDTH = 640
 MAX_LOG_LINES_PER_STEP = 1000  # the latest ones are kept
+# After a step that sends keys, wait at most this long for the screen to settle before the
+# screenshot and the next step: a real TV drops keys sent while a page is still loading.
+SETTLE_TIMEOUT = 4.0
+SETTLE_QUIET = 0.8  # a Roku TV pauses up to ~0.6 s while drawing a page
+SIM_SETTLE_QUIET = 0.0  # the simulator draws each screen at once
+HOME = "home"  # ``assert_app: home`` expects the home screen
+APP_POLL_INTERVAL = 0.5
+SETTLE_INTERVAL = 0.2
 
 
 class StepStatus(StrEnum):
@@ -80,7 +96,8 @@ class Runner:
     With a ``screen``, a screenshot is kept after every step for reports. With an ``agent``,
     ``goal`` and ``assert_screen`` steps can run (and the agent's screen is used by default).
     With ``logs``, each step keeps the log lines received while it ran, and fails if one of them
-    matches the spec's ``fail_on_log`` patterns.
+    matches the spec's ``fail_on_log`` patterns. With a screen, steps that send keys end once
+    the screen has reacted and settled (at most ``settle_timeout`` seconds).
     """
 
     def __init__(
@@ -94,6 +111,8 @@ class Runner:
         clock: Callable[[], float] = time.monotonic,
         on_step: Callable[[StepResult], None] | None = None,
         should_stop: Callable[[], bool] = lambda: False,
+        settle_timeout: float = SETTLE_TIMEOUT,
+        settle_quiet: float = SETTLE_QUIET,
     ) -> None:
         self.device = device
         self.agent = agent
@@ -103,6 +122,8 @@ class Runner:
         self._sleep = sleep
         self._clock = clock
         self._on_step = on_step
+        self.settle_timeout = settle_timeout
+        self.settle_quiet = settle_quiet
 
     def run(self, spec: TestSpec) -> RunResult:
         result = RunResult(spec.name)
@@ -129,8 +150,12 @@ class Runner:
             start = self._clock()
             cursors = [session.next_id for session in self.logs]
             agent: AgentResult | None = None
+            frame: Image.Image | None = None
             try:
+                before = self._signature() if _sends_keys(step) else None
                 agent = self._execute(step)
+                if before is not None:
+                    frame = self._settle(before)
             except StepFailed as e:
                 failed = True
                 status, message, agent = StepStatus.FAILED, str(e), e.agent
@@ -153,7 +178,7 @@ class Runner:
                     status,
                     elapsed,
                     message,
-                    screenshot=self._screenshot(),
+                    screenshot=self._screenshot(frame),
                     turns=tuple(agent.turns) if agent else (),
                     usage=agent.usage if agent else Usage(),
                     logs=logs,
@@ -175,11 +200,35 @@ class Runner:
         lines.sort(key=lambda line: line.time)
         return tuple(lines[-MAX_LOG_LINES_PER_STEP:])
 
-    def _screenshot(self) -> bytes | None:
+    def _screenshot(self, frame: Image.Image | None = None) -> bytes | None:
         if self.screen is None:
             return None
         try:
-            return encode_jpeg(self.screen.capture(), max_width=REPORT_IMAGE_WIDTH, quality=70)
+            frame = frame or self.screen.capture()
+        except FrameError:
+            return None
+        return encode_jpeg(frame, max_width=REPORT_IMAGE_WIDTH, quality=70)
+
+    def _signature(self) -> Image.Image | None:
+        if self.screen is None or self.settle_timeout <= 0:
+            return None
+        try:
+            return signature(self.screen.capture())
+        except FrameError:
+            return None
+
+    def _settle(self, before: Image.Image) -> Image.Image | None:
+        assert self.screen is not None
+        try:
+            return wait_for_stable(
+                self.screen,
+                timeout=self.settle_timeout,
+                interval=SETTLE_INTERVAL,
+                quiet=self.settle_quiet,
+                changed_from=before,
+                sleep=self._sleep,
+                clock=self._clock,
+            )
         except FrameError:
             return None
 
@@ -197,7 +246,7 @@ class Runner:
         elif isinstance(step, TypeStep):
             self.device.type_text(step.type)
         elif isinstance(step, AssertAppStep):
-            self._assert_app(step.assert_app)
+            self._assert_app(step)
         elif isinstance(step, GoalStep):
             outcome = self._require_agent().achieve(step.goal, max_steps=step.max_steps)
             if not outcome.success:
@@ -217,13 +266,16 @@ class Runner:
             raise StepFailed("this step needs a vision model and a screen source")
         return self.agent
 
-    def _assert_app(self, expected: str) -> None:
-        active = self.device.active_app()
-        wanted = expected.casefold()
-        if active is None:
-            raise StepFailed(f"expected app {expected!r}, but the home screen is showing")
-        if wanted not in (active.id.casefold(), active.name.casefold()):
-            raise StepFailed(f"expected app {expected!r}, but {active.name!r} is in front")
+    def _assert_app(self, step: AssertAppStep) -> None:
+        """Check the foreground app, asking again until it matches or the timeout passes."""
+        deadline = self._clock() + step.timeout
+        while True:
+            problem = _app_mismatch(self.device.active_app(), step.assert_app)
+            if not problem:
+                return
+            if self._clock() >= deadline or self._should_stop():
+                raise StepFailed(problem)
+            self._sleep(APP_POLL_INTERVAL)
 
 
 def _first_match(lines: Sequence[LogLine], patterns: Sequence[re.Pattern[str]]) -> str:
@@ -236,3 +288,19 @@ def _first_match(lines: Sequence[LogLine], patterns: Sequence[re.Pattern[str]]) 
                 where = f" ({line.source})" if line.source else ""
                 return f"log{where} matched {pattern.pattern!r}: {line.text[:200]}"
     return ""
+
+
+def _app_mismatch(active: App | None, expected: str) -> str:
+    """Why ``active`` is not the ``expected`` app, or ``""`` when it is."""
+    wanted = expected.casefold()
+    if wanted == HOME:
+        return f"expected the home screen, but {active.name!r} is in front" if active else ""
+    if active is None:
+        return f"expected app {expected!r}, but the home screen is showing"
+    if wanted not in (active.id.casefold(), active.name.casefold()):
+        return f"expected app {expected!r}, but {active.name!r} is in front"
+    return ""
+
+
+def _sends_keys(step: Step) -> bool:
+    return isinstance(step, PressStep | LaunchStep | TypeStep)

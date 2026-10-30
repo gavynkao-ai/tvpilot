@@ -1050,7 +1050,59 @@ function updateKeyField() {
   else if (keep) key.placeholder = t("Set ({hint}). Leave empty to keep it.", { hint: models.info.key_hint || "…" });
   else key.placeholder = t("Paste your API key");
   const example = MODEL_EXAMPLES[$("#model-provider").value];
-  $("#model-name").placeholder = example ? t("e.g. {example}", { example }) : "";
+  $("#model-name").placeholder = example ? t("e.g. {example}", { example }) : t("Model name");
+}
+
+const CUSTOM_MODEL = "__custom__";
+
+function showModelMessage(text) {
+  $("#model-select").replaceChildren(el("option", { value: "", text, disabled: "" }), el("option", { value: CUSTOM_MODEL, text: t("Other (type a name)…") }));
+}
+
+/** Fill the model menu, keeping ``wanted`` selected (added if the provider does not list it). */
+function fillModelSelect(ids, wanted, inUse) {
+  const options = ids.map((id) => el("option", { value: id, text: id === inUse ? t("{model} (in use)", { model: id }) : id }));
+  if (wanted && !ids.includes(wanted)) options.unshift(el("option", { value: wanted, text: t("{model} (not in the list)", { model: wanted }) }));
+  options.push(el("option", { value: CUSTOM_MODEL, text: t("Other (type a name)…") }));
+  const select = $("#model-select");
+  select.replaceChildren(...options);
+  const suggested = provider($("#model-provider").value)?.model;
+  select.value = wanted || (ids.includes(suggested) ? suggested : (ids[0] ?? CUSTOM_MODEL));
+  pickModel(select.value);
+}
+
+function pickModel(value) {
+  const custom = value === CUSTOM_MODEL;
+  $("#model-name").hidden = !custom;
+  if (custom) {
+    $("#model-name").focus();
+  } else {
+    $("#model-name").value = value;
+  }
+}
+
+let modelListRequest = 0;
+
+/** Ask the provider which models it offers (with the key in the form, or the one in use). */
+async function loadModelList() {
+  const wanted = $("#model-name").value.trim();
+  const body = { provider: $("#model-provider").value, base_url: $("#model-base-url").value.trim(), api_key: $("#model-key").value.trim() || null };
+  if (!body.base_url) return;
+  const request = ++modelListRequest;
+  showModelMessage(t("Loading models…"));
+  $("#model-select").value = "";
+  try {
+    const result = await post("/api/settings/model/list", body);
+    if (request !== modelListRequest) return; // a newer request is on its way
+    fillModelSelect(result.models, wanted, result.current);
+  } catch (error) {
+    if (request !== modelListRequest) return;
+    const needsKey = error.message.includes("API key");
+    showModelMessage(needsKey ? t("Enter the API key to see the models") : t("Cannot load the list"));
+    $("#model-select").value = wanted ? CUSTOM_MODEL : "";
+    if (wanted) pickModel(CUSTOM_MODEL);
+    if (!needsKey) showModelResult("error", error.message);
+  }
 }
 
 function chooseProvider(id) {
@@ -1059,6 +1111,7 @@ function chooseProvider(id) {
   if (chosen.base_url) $("#model-base-url").value = chosen.base_url;
   $("#model-name").value = chosen.model;
   updateKeyField();
+  loadModelList();
 }
 
 function fillModelForm(info) {
@@ -1075,6 +1128,8 @@ function fillModelForm(info) {
   $("#model-forget").hidden = !(info.saved || info.source === "web");
   showModelResult("", "");
   updateKeyField();
+  $("#model-name").hidden = true;
+  loadModelList();
 }
 
 function showModelResult(kind, text) {
@@ -1107,6 +1162,10 @@ function setUpModelSettings() {
   $("#model-close").addEventListener("click", () => $("#model-dialog").close());
   $("#model-provider").addEventListener("change", (event) => chooseProvider(event.target.value));
   $("#model-base-url").addEventListener("input", updateKeyField);
+  $("#model-base-url").addEventListener("change", loadModelList);
+  $("#model-key").addEventListener("change", loadModelList);
+  $("#model-reload").addEventListener("click", loadModelList);
+  $("#model-select").addEventListener("change", (event) => pickModel(event.target.value));
   $("#model-test").addEventListener("click", async () => {
     showModelResult("", t("Testing…"));
     $("#model-test").disabled = true;

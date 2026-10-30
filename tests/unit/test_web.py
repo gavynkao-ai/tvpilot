@@ -120,7 +120,7 @@ def test_press_errors(web: Harness, body: dict[str, Any], status: int) -> None:
 def test_unreachable_device(web: Harness) -> None:
     with SimulatorServer() as server:
         address = (server.host, server.port)
-    web.state.device = RokuDevice(address[0], port=address[1], timeout=0.5)
+    web.state.device = RokuDevice(address[0], port=address[1], timeout=0.5, retry_delays=())
     assert web.client.post("/api/press", json={"keys": ["Up"]}).status_code == 502
     assert web.client.get("/api/apps").status_code == 502
 
@@ -183,7 +183,7 @@ def test_run_spec_and_events(web: Harness) -> None:
 
 
 def test_run_failure_and_text(web: Harness) -> None:
-    text = "name: Wrong\nsteps:\n  - assert_app: MusicBox\n  - press: Home\n"
+    text = "name: Wrong\nsteps:\n  - assert_app: MusicBox\n    timeout: 0\n  - press: Home\n"
     web.client.post("/api/run", json={"text": text})
     done = web.finished()
     assert done["status"] == "failed"
@@ -364,7 +364,9 @@ def test_chat_spec_diff_uses_normalized_editor_text(web: Harness) -> None:
 
 
 def test_chat_knows_the_last_run(web: Harness) -> None:
-    web.client.post("/api/run", json={"text": "name: Bad\nsteps:\n  - assert_app: MusicBox\n"})
+    web.client.post(
+        "/api/run", json={"text": "name: Bad\nsteps:\n  - assert_app: MusicBox\n    timeout: 0\n"}
+    )
     web.finished()
     assert web.state.last_run is not None
     web.replies = [{"reply": "It failed."}]

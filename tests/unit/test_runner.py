@@ -1,3 +1,4 @@
+import io
 from dataclasses import dataclass, field
 
 import pytest
@@ -214,9 +215,46 @@ def test_screenshot_after_every_step_and_frame_errors_are_tolerated() -> None:
                 raise FrameError("glitch")
             return self.image
 
-    runner = Runner(FakeDevice(), screen=FlakyScreen(), sleep=lambda _: None)
+    runner = Runner(FakeDevice(), screen=FlakyScreen(), sleep=lambda _: None, settle_timeout=0)
     result = runner.run(parse_spec({"name": "s", "steps": [{"press": "Up"}] * 3}))
     assert [step.screenshot is not None for step in result.steps] == [True, False, True]
+
+
+def test_key_steps_wait_for_the_screen_to_react_and_settle() -> None:
+    """A real TV redraws a moment after the key, then animates; the next step waits for both."""
+    old, moving, new = (Image.new("RGB", (64, 36), color) for color in ("black", "gray", "white"))
+
+    class SlowTV(StaticScreen):
+        def __init__(self) -> None:
+            super().__init__()
+            self.frames: list[Image.Image] = []
+
+        def capture(self) -> Image.Image:
+            return self.frames.pop(0) if self.frames else self.image
+
+    screen = SlowTV()
+    device = FakeDevice()
+    now = [0.0]
+
+    def press(key: str) -> None:
+        device.calls.append(f"press {key}")
+        # Before the step: old. Then two frames of the old screen, an animation, the new screen.
+        screen.frames = [old, old, moving, new]
+        screen.image = new
+
+    device.press = press  # type: ignore[method-assign]
+    screen.frames = [old]
+    runner = Runner(
+        device,
+        screen=screen,
+        sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+        clock=lambda: now[0],
+    )
+    result = runner.run(parse_spec({"name": "s", "steps": [{"press": "Down"}]}))
+    assert result.steps[0].status is StepStatus.PASSED
+    assert screen.frames == []  # it looked past the two unchanged frames and the animation
+    shot = Image.open(io.BytesIO(result.steps[0].screenshot or b""))
+    assert shot.getpixel((0, 0)) == (255, 255, 255)
 
 
 def test_stop_request_skips_remaining_steps() -> None:
@@ -231,3 +269,32 @@ def test_stop_request_skips_remaining_steps() -> None:
         StepStatus.SKIPPED,
     ]
     assert result.steps[1].message == "stopped"
+
+
+def test_assert_app_home() -> None:
+    device = FakeDevice()
+    runner = Runner(device, sleep=lambda _: None)
+    spec = parse_spec({"name": "s", "steps": [{"assert_app": "Home"}]})
+    assert runner.run(spec).steps[0].status is StepStatus.PASSED
+    device.foreground = App("12", "StreamFlix")
+    spec = parse_spec({"name": "s", "steps": [{"assert_app": "Home", "timeout": 0}]})
+    failed = runner.run(spec).steps[0]
+    assert failed.status is StepStatus.FAILED
+    assert failed.message == "expected the home screen, but 'StreamFlix' is in front"
+
+
+def test_assert_app_waits_for_the_app_to_come_up() -> None:
+    """After Home a real Roku TV still reports the old app for about a second."""
+    device = FakeDevice(foreground=App("12", "StreamFlix"))
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        if now[0] >= 1.5:
+            device.foreground = None
+
+    runner = Runner(device, sleep=sleep, clock=lambda: now[0])
+    spec = parse_spec({"name": "s", "steps": [{"assert_app": "home"}, {"assert_app": "x"}]})
+    result = runner.run(spec)
+    assert [step.status for step in result.steps] == [StepStatus.PASSED, StepStatus.FAILED]
+    assert now[0] == 1.5 + 5.0  # the second one gave up after its 5 s timeout

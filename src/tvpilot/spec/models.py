@@ -103,10 +103,16 @@ class TypeStep(_Step):
 
 
 class AssertAppStep(_Step):
-    """Check which app is in the foreground, by ID or name."""
+    """Check which app is in the foreground, by ID or name ("home" for the home screen)."""
 
     action: ClassVar[str] = "assert_app"
     assert_app: str = Field(min_length=1)
+    timeout: float = Field(
+        default=5.0,
+        ge=0,
+        le=120,
+        description="Seconds to keep checking: a TV switches apps a moment after the key.",
+    )
 
     def describe(self) -> str:
         return f"assert app is {self.assert_app}"

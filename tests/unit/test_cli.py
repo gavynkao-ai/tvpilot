@@ -49,7 +49,9 @@ def test_run_passing_spec(tmp_path: Path) -> None:
 
 def test_run_failing_spec(tmp_path: Path) -> None:
     spec = tmp_path / "fail.yaml"
-    spec.write_text("name: Wrong app\nsteps:\n  - assert_app: MusicBox\n  - press: Home\n")
+    spec.write_text(
+        "name: Wrong app\nsteps:\n  - assert_app: MusicBox\n    timeout: 0\n  - press: Home\n"
+    )
     result = runner.invoke(app, ["run", str(spec), "-d", "sim"])
     assert result.exit_code == cli.EXIT_FAILED
     assert "FAIL   1. assert app is MusicBox" in result.output
@@ -90,7 +92,10 @@ def test_commands_against_external_simulator() -> None:
 
 
 @pytest.mark.parametrize("command", [["press", "Home"], ["apps"], ["info"]])
-def test_unreachable_device_is_reported(command: list[str]) -> None:
+def test_unreachable_device_is_reported(
+    command: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("tvpilot.devices.roku.RETRY_DELAYS", ())
     with SimulatorServer() as server:
         address = f"{server.host}:{server.port}"
     result = runner.invoke(app, [*command, "-d", address])

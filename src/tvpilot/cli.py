@@ -56,6 +56,7 @@ from tvpilot.spec import (
     load_spec,
 )
 from tvpilot.spec.models import GoalStep
+from tvpilot.spec.runner import SETTLE_QUIET, SIM_SETTLE_QUIET
 from tvpilot.video import FrameError, FrameSource, SimulatorFrameSource, URLFrameSource
 from tvpilot.video.capture import CaptureCardSource
 
@@ -309,6 +310,7 @@ def _execute(
                 screen=session.screen,
                 logs=session.logs,
                 on_step=_print_step,
+                settle_quiet=SIM_SETTLE_QUIET if session.tv else SETTLE_QUIET,
             )
             result = runner.run(spec)
     except FrameError as e:
@@ -577,7 +579,13 @@ def serve(
         log = [SIM]  # the simulator's console, so the Logs tab has something to show
     try:
         with _open_session(device, screen) as session, ExitStack() as stack:
-            shared = stack.enter_context(LatestFrame(session.screen)) if session.screen else None
+            # A capture card can keep up with a smooth live view; the simulator draws each frame.
+            fps = 10 if device == SIM else 30
+            shared = (
+                stack.enter_context(LatestFrame(session.screen, fps=fps))
+                if session.screen
+                else None
+            )
             state = WebState(
                 device=session.device,
                 device_label=device,

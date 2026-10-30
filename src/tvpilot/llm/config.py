@@ -14,8 +14,9 @@ Precedence:
 import contextlib
 import json
 import os
+import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -152,6 +153,34 @@ def resolve_settings(
         return found, "environment"
     saved = load_saved()
     return (saved, "saved") if saved is not None else None
+
+
+# Words in model ids that mean the model cannot chat about a screenshot: speech, image or video
+# generation, embeddings, real-time audio. Provider lists are long and mostly these.
+_NOT_FOR_SCREENS = re.compile(
+    r"tts|audio|speech|transcribe|whisper|embed|imagen|veo|dall-e|gpt-image|moderation|"
+    r"realtime|live|-image\b|image-preview|nano-banana|lyria|aqa|search|computer-use|robotics",
+    re.IGNORECASE,
+)
+
+
+def screen_models(ids: Iterable[str]) -> list[str]:
+    """The ids that may be chat models able to read screenshots, sorted for a menu."""
+    return sorted({i for i in ids if i and not _NOT_FOR_SCREENS.search(i)}, key=_natural)
+
+
+def _natural(text: str) -> list[int | str]:
+    """Sort key that orders numbers by value: gemini-3.10 after gemini-3.9."""
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", text.lower())]
+
+
+def fetch_models(settings: ModelSettings) -> list[str]:
+    """The provider's models for these settings (the model name in them is not needed)."""
+    model = build_model(settings)
+    try:
+        return screen_models(model.list_models())
+    finally:
+        model.close()
 
 
 def build_model(settings: ModelSettings) -> OpenAICompatModel:

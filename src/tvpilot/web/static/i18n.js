@@ -215,6 +215,14 @@ const ZH = {
   '{model} answered "{reply}" but may not read images. Choose a vision model.':
     "{model} 回答了「{reply}」，但可能看不懂圖片。請選擇視覺模型。",
   "Model settings saved.": "模型設定已儲存。",
+  "Reload the list": "重新載入清單",
+  "Model name": "模型名稱",
+  "Other (type a name)…": "其他（自行輸入）…",
+  "{model} (in use)": "{model}（使用中）",
+  "{model} (not in the list)": "{model}（不在清單中）",
+  "Loading models…": "載入模型清單中…",
+  "Enter the API key to see the models": "輸入 API Key 後即可看到模型清單",
+  "Cannot load the list": "無法載入清單",
   "Forget the key entered here and the saved settings?": "要忘記在此輸入的 Key 和已儲存的設定嗎？",
 
   // activity feed

@@ -1,9 +1,10 @@
 """Frame sources and helpers for comparing and encoding screenshots."""
 
 import io
+import sys
 import time
 from collections.abc import Callable
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 from PIL import Image, ImageChops, ImageStat
@@ -16,6 +17,8 @@ PIXEL_CHANGE_LEVEL = 24  # a signature pixel "changed" if it moved by more than 
 # Fraction of changed signature pixels that counts as a screen change. Small enough to catch an
 # icon swap (a play/pause toggle is ~0.002), large enough to ignore capture and JPEG noise.
 CHANGE_THRESHOLD = 0.001
+# A Roku TV starts redrawing 0.2-0.3 s after a keypress, now and then only after 0.8 s.
+REACT_TIMEOUT = 1.2
 BLANK_THRESHOLD = 12.0  # mean brightness (0-255) below which a frame counts as blank
 
 
@@ -72,17 +75,45 @@ def difference(a: Image.Image, b: Image.Image) -> float:
 
 
 def is_blank(image: Image.Image) -> bool:
-    return float(ImageStat.Stat(signature(image)).mean[0]) < BLANK_THRESHOLD
+    return _is_blank_signature(signature(image))
 
 
-def encode_jpeg(image: Image.Image, *, max_width: int = 1024, quality: int = 75) -> bytes:
-    """Downscale (keeping aspect ratio) and JPEG-encode a frame for a model or a report."""
+def _is_blank_signature(thumbnail: Image.Image) -> bool:
+    return float(ImageStat.Stat(thumbnail).mean[0]) < BLANK_THRESHOLD
+
+
+def encode_jpeg(
+    image: Image.Image, *, max_width: int = 1024, quality: int = 75, fast: bool = False
+) -> bytes:
+    """Downscale (keeping aspect ratio) and JPEG-encode a frame for a model or a report.
+
+    ``fast`` trades a little sharpness and size for speed, for the live view. It uses OpenCV
+    when a capture card has already loaded it: about three times faster than Pillow, and it
+    lets the capture thread run meanwhile.
+    """
+    if fast and "cv2" in sys.modules and image.mode == "RGB":
+        return _encode_with_opencv(image, max_width, quality)
     if image.width > max_width:
         height = round(image.height * max_width / image.width)
-        image = image.resize((max_width, height), Image.Resampling.LANCZOS)
+        resample = Image.Resampling.BILINEAR if fast else Image.Resampling.LANCZOS
+        image = image.resize((max_width, height), resample)
     buffer = io.BytesIO()
-    image.convert("RGB").save(buffer, format="JPEG", quality=quality, optimize=True)
+    image.convert("RGB").save(buffer, format="JPEG", quality=quality, optimize=not fast)
     return buffer.getvalue()
+
+
+def _encode_with_opencv(image: Image.Image, max_width: int, quality: int) -> bytes:
+    import numpy as np  # noqa: PLC0415 - comes with OpenCV
+
+    cv2: Any = sys.modules["cv2"]
+    frame = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
+    if image.width > max_width:
+        height = round(image.height * max_width / image.width)
+        frame = cv2.resize(frame, (max_width, height), interpolation=cv2.INTER_AREA)
+    ok, data = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:  # pragma: no cover - OpenCV encodes any 8-bit image
+        raise FrameError("cannot encode the frame")
+    return bytes(data)
 
 
 def wait_for_stable(
@@ -90,17 +121,41 @@ def wait_for_stable(
     *,
     timeout: float = 5.0,
     interval: float = 0.3,
+    quiet: float = 0.0,
+    changed_from: Image.Image | None = None,
+    react_timeout: float = REACT_TIMEOUT,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> Image.Image:
-    """Capture until two consecutive frames match (animations finished), or until ``timeout``."""
-    deadline = clock() + timeout
-    previous = source.capture()
+    """Capture until the screen stops changing (animations finished), or until ``timeout``.
+
+    The screen counts as settled once two consecutive frames match and nothing has changed for
+    ``quiet`` seconds: a real TV draws a page in bursts with pauses of up to about 0.6 s. A
+    black screen is still loading, so it does not count as settled before ``timeout``.
+
+    ``changed_from`` is the signature of the screen before a key press. A real TV can take most
+    of a second to react, and two matching frames of the old screen would look settled, so
+    until the screen differs from it (or ``react_timeout`` passes) matching frames do not count.
+    """
+    started = clock()
+    deadline = started + timeout
+    react_deadline = started + min(react_timeout, timeout)
+    previous = signature(source.capture())
+    still_since = started
     while True:
         sleep(interval)
-        current = source.capture()
-        if difference(signature(previous), signature(current)) < CHANGE_THRESHOLD:
-            return current
-        if clock() >= deadline:
-            return current
+        frame = source.capture()
+        current = signature(frame)
+        now = clock()
+        if now >= deadline:
+            return frame
+        if changed_from is not None:
+            if difference(changed_from, current) < CHANGE_THRESHOLD and now < react_deadline:
+                previous = current
+                continue
+            changed_from = None
+        if difference(previous, current) >= CHANGE_THRESHOLD:
+            still_since = now
+        elif now - still_since >= quiet and not _is_blank_signature(current):
+            return frame
         previous = current

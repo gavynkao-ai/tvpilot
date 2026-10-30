@@ -28,6 +28,12 @@ TEST_COLOR = "red"
 TEST_PROMPT = "What color is the square in this image? Answer with one word."
 
 
+class ModelListRequest(BaseModel):
+    provider: str = Field(default="custom", max_length=40)
+    base_url: str = Field(min_length=1, max_length=500)
+    api_key: str | None = Field(default=None, max_length=1000)  # empty: the current key
+
+
 class ModelSettingsRequest(BaseModel):
     provider: str = Field(default="custom", max_length=40)
     base_url: str = Field(min_length=1, max_length=500)
@@ -58,6 +64,19 @@ def add_settings_routes(app: FastAPI, state: "WebState") -> None:
         state.model_settings = None
         forget_saved()
         return describe(state)
+
+    @app.post("/api/settings/model/list")
+    def list_models(body: ModelListRequest) -> dict[str, Any]:
+        """The provider's models that can read screenshots, for the model menu."""
+        base_url, api_key, provider = _endpoint(body.base_url, body.api_key, body.provider, state)
+        settings = ModelSettings(base_url, "", api_key, provider)
+        try:
+            models = state.list_models(settings)
+        except LLMError as e:
+            raise HTTPException(502, str(e)) from e
+        current = resolve_settings(override=state.model_settings)
+        in_use = current[0].model if current and current[0].base_url == base_url else None
+        return {"models": models, "current": in_use}
 
     @app.post("/api/settings/model/test")
     def test_model(body: ModelSettingsRequest) -> dict[str, Any]:
@@ -103,23 +122,26 @@ def describe(state: "WebState") -> dict[str, Any]:
 
 
 def _settings_from(body: ModelSettingsRequest, state: "WebState") -> ModelSettings:
-    base_url = body.base_url.strip()
+    base_url, api_key, provider = _endpoint(body.base_url, body.api_key, body.provider, state)
+    return ModelSettings(base_url, body.model.strip(), api_key, provider)
+
+
+def _endpoint(
+    base_url: str, api_key: str | None, provider_id: str, state: "WebState"
+) -> tuple[str, str, str]:
+    """The base URL, the key to use (the one in use if none was entered), and the provider."""
+    base_url = base_url.strip()
     if not base_url.startswith(("http://", "https://")):
         raise HTTPException(400, "the base URL must start with http:// or https://")
-    provider = next((p for p in PROVIDERS if p.id == body.provider), None)
-    api_key = (body.api_key or "").strip()
-    if not api_key:  # keep the key in use, as long as it is for the same endpoint
+    provider = next((p for p in PROVIDERS if p.id == provider_id), None)
+    key = (api_key or "").strip()
+    if not key:  # keep the key in use, as long as it is for the same endpoint
         current = resolve_settings(override=state.model_settings)
         if current is not None and current[0].base_url == base_url:
-            api_key = current[0].api_key
-    if not api_key and (provider is None or provider.needs_key):
+            key = current[0].api_key
+    if not key and (provider is None or provider.needs_key):
         raise HTTPException(400, "enter the API key")
-    return ModelSettings(
-        base_url=base_url,
-        model=body.model.strip(),
-        api_key=api_key,
-        provider=provider.id if provider else "custom",
-    )
+    return base_url, key, provider.id if provider else "custom"
 
 
 def _test_image() -> bytes:

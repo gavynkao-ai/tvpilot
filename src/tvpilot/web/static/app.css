@@ -470,6 +470,8 @@ pre.spec {
 .model-result.warn { color: var(--skip); }
 .model-result.error { color: var(--fail); }
 .actions .spacer { flex: 1; }
+.model-pick { display: grid; grid-template-columns: 1fr auto; gap: 6px; min-width: 0; }
+.model-pick input { grid-column: 1 / -1; }
 
 /* --- toast ------------------------------------------------------------------------------ */
 .toast {

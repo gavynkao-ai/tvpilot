@@ -1,40 +1,97 @@
-"""HDMI capture card input through OpenCV (optional extra: ``pip install tvpilot[capture]``)."""
+"""HDMI capture card input through OpenCV (optional extra: ``pip install tvpilot[capture]``).
 
+Which OpenCV backend works best depends on the card and the system. On Windows, Media
+Foundation is tried first: with common USB HDMI sticks (such as MS2109 ones) DirectShow offers
+only uncompressed YUY2, about 5 frames a second at 1080p against 27 with Media Foundation. A
+backend that opens but delivers nothing, or only all-zero frames (what DirectShow shows when
+the HDMI input has no signal), is passed over for the next one; if none shows a picture, the
+first that delivered frames is kept, since the screen may really be black.
+"""
+
+import sys
+import time
+from collections.abc import Callable
 from types import TracebackType
 from typing import Any, Self
 
 from PIL import Image
 
 from tvpilot.video.frames import FrameError
+from tvpilot.video.opencv import import_cv2
+
+PROBE_SECONDS = 3.0  # how long a backend may take to deliver a picture, after opening
+FRESH_SECONDS = 0.25  # reads closer together than this need no buffered frame dropped
+
+
+def backends(cv2: Any) -> list[tuple[str, int]]:
+    """OpenCV capture backends to try, best first, for this platform."""
+    if sys.platform == "win32":
+        return [("MSMF", cv2.CAP_MSMF), ("DSHOW", cv2.CAP_DSHOW)]
+    return [("default", cv2.CAP_ANY)]
 
 
 class CaptureCardSource:
     """Reads frames from a video capture device (e.g. a USB HDMI capture card)."""
 
-    def __init__(self, index: int = 0, *, width: int = 1280, height: int = 720) -> None:
+    def __init__(
+        self,
+        index: int = 0,
+        *,
+        width: int = 1280,
+        height: int = 720,
+        probe_seconds: float = PROBE_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         try:
-            import cv2  # noqa: PLC0415 - optional dependency
+            cv2 = import_cv2("capture cards")
         except ImportError as e:
-            raise FrameError("capture cards need OpenCV: pip install 'tvpilot[capture]'") from e
+            raise FrameError(str(e)) from e
         self._cv2: Any = cv2
-        self._capture: Any = cv2.VideoCapture(index)
-        if not self._capture.isOpened():  # pragma: no cover - needs hardware
-            raise FrameError(f"cannot open capture device {index}")
-        self._capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)  # pragma: no cover
-        self._capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)  # pragma: no cover
+        self._clock = clock
+        self._last_read = -float("inf")
+        self.backend = ""
+        fallback: tuple[str, Any] | None = None  # opened, but only black so far
+        tried = []
+        for name, api in backends(cv2):
+            capture = cv2.VideoCapture(index, api)
+            if not capture.isOpened():
+                capture.release()
+                tried.append(f"{name}: cannot open")
+                continue
+            capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            picture = _probe(capture, probe_seconds, clock)
+            if picture is True:
+                if fallback is not None:
+                    fallback[1].release()
+                self.backend, self._capture = name, capture
+                return
+            if picture is False and fallback is None:
+                fallback = (name, capture)  # maybe the screen really is black
+                tried.append(f"{name}: black")
+            else:
+                capture.release()
+                tried.append(f"{name}: no frames" if picture is None else f"{name}: black")
+        if fallback is None:
+            raise FrameError(f"cannot open capture device {index} ({'; '.join(tried)})")
+        self.backend, self._capture = fallback
 
-    def capture(self) -> Image.Image:  # pragma: no cover - needs hardware
-        # Drop a buffered frame so we return what is on screen now, not a stale one.
-        self._capture.grab()
+    def capture(self) -> Image.Image:
+        # After a pause the driver may hold a frame from before it: drop that one so we return
+        # what is on screen now. A steady reader (the live view) always gets fresh frames, and
+        # dropping one each time would halve its frame rate.
+        if self._clock() - self._last_read > FRESH_SECONDS:
+            self._capture.grab()
         ok, frame = self._capture.read()
-        if not ok:
+        self._last_read = self._clock()
+        if not ok or frame is None:
             raise FrameError("capture device returned no frame")
         return Image.fromarray(self._cv2.cvtColor(frame, self._cv2.COLOR_BGR2RGB))
 
-    def close(self) -> None:  # pragma: no cover - needs hardware
+    def close(self) -> None:
         self._capture.release()
 
-    def __enter__(self) -> Self:  # pragma: no cover - needs hardware
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(
@@ -42,5 +99,22 @@ class CaptureCardSource:
         exc_type: type[BaseException] | None,
         exc: BaseException | None,
         tb: TracebackType | None,
-    ) -> None:  # pragma: no cover - needs hardware
+    ) -> None:
         self.close()
+
+
+def _probe(capture: Any, seconds: float, clock: Callable[[], float]) -> bool | None:
+    """True once a frame with any picture arrives, False if frames came but all were zero,
+    None if no frame came at all."""
+    got_frames = False
+    deadline = clock() + seconds
+    while True:
+        ok, frame = capture.read()
+        if ok and frame is not None:
+            got_frames = True
+            if frame.max() > 0:
+                return True
+        else:
+            time.sleep(0.01)  # a device that is still starting can fail reads very quickly
+        if clock() >= deadline:
+            return False if got_frames else None

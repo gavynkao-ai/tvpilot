@@ -137,6 +137,12 @@ AI steps need to see the screen. With `--device sim` that is automatic; with a r
 `--screen 0` for an HDMI capture card (`pip install 'tvpilot[capture]'`) or `--screen URL` for
 any HTTP endpoint that returns a screenshot.
 
+> **Capture cards on Windows with WSL:** WSL cannot see USB video devices, so run TVPilot on
+> Windows itself. From the project folder, `uv tool install --editable ".[capture,serial,ssh]"`
+> installs a `tvpilot` command on Windows that runs the same code. TVPilot opens the card with
+> Media Foundation (fast, about 30 fps at 1080p with common USB HDMI sticks) and falls back to
+> DirectShow; if the picture stays black, check that the HDMI source is on and not HDCP-protected.
+
 Add `--report report.html` to `run` or `goal` for a self-contained HTML report with the agent's
 full trace.
 
@@ -335,7 +341,8 @@ name: Launch an app and return home
 steps:
   - launch: tubeview          # app ID or name; partial names work if unique
   - wait: 0.5                 # seconds
-  - assert_app: TubeView      # fails if another app (or the home screen) is in front
+  - assert_app: TubeView      # fails if another app (or the home screen) is in front;
+                              # `assert_app: home` expects the home screen
   - press: Down
     repeat: 3                 # optional: repeat with `interval` seconds between presses
     name: Scroll the list     # optional: label shown in output

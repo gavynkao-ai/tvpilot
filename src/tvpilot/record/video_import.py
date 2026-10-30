@@ -6,14 +6,15 @@ from typing import Any
 from PIL import Image
 
 from tvpilot.record.recording import Recorder, Recording, RecordingError
+from tvpilot.video.opencv import import_cv2
 
 
 def import_video(video: Path, root: Path, *, fps: float = 2.0) -> Recording:
     """Sample ``video`` at about ``fps`` frames per second into a new recording at ``root``."""
     try:
-        import cv2  # noqa: PLC0415 - optional dependency
+        cv2 = import_cv2("importing videos")
     except ImportError as e:
-        raise RecordingError("importing videos needs OpenCV: pip install 'tvpilot[capture]'") from e
+        raise RecordingError(str(e)) from e
 
     capture: Any = cv2.VideoCapture(str(video))
     if not capture.isOpened():

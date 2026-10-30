@@ -298,8 +298,12 @@
           <select id="model-provider"></select>
           <label for="model-base-url">Base URL</label>
           <input id="model-base-url" type="text" placeholder="https://…/v1" autocomplete="off" spellcheck="false" />
-          <label for="model-name">Model</label>
-          <input id="model-name" type="text" autocomplete="off" spellcheck="false" />
+          <label for="model-select">Model</label>
+          <div class="model-pick">
+            <select id="model-select"></select>
+            <button id="model-reload" class="btn small" type="button" title="Reload the list" aria-label="Reload the list">↻</button>
+            <input id="model-name" type="text" autocomplete="off" spellcheck="false" aria-label="Model name" hidden />
+          </div>
           <label for="model-key">API key</label>
           <input id="model-key" type="password" autocomplete="off" spellcheck="false" />
         </div>

@@ -134,3 +134,63 @@ def test_capture_card_without_opencv(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(builtins, "__import__", no_cv2)
     with pytest.raises(FrameError, match=r"tvpilot\[capture\]"):
         CaptureCardSource(0)
+
+
+def test_fast_encoding_uses_opencv_when_loaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    import cv2  # noqa: PLC0415, F401 - loaded, as with a capture card
+
+    from tvpilot.video.frames import encode_jpeg  # noqa: PLC0415
+
+    image = Image.new("RGB", (1280, 720), (200, 40, 40))
+    with Image.open(io.BytesIO(encode_jpeg(image, max_width=960, fast=True))) as fast:
+        assert fast.size == (960, 540)
+        red = fast.getpixel((10, 10))
+        assert isinstance(red, tuple)
+        assert abs(red[0] - 200) < 8  # colors stay in RGB order
+    monkeypatch.delitem(sys.modules, "cv2")  # without OpenCV: Pillow
+    with Image.open(io.BytesIO(encode_jpeg(image, max_width=960, fast=True))) as slow:
+        assert slow.size == (960, 540)
+
+
+def test_wait_for_stable_waits_for_the_tv_to_react() -> None:
+    old, new = solid((0, 0, 0)), solid((200, 0, 0))
+    source, clock = ScriptedSource([old, old, old, new, new]), FakeClock()
+    result = wait_for_stable(
+        source, interval=0.5, changed_from=signature(old), sleep=clock.sleep, clock=clock
+    )
+    assert result.getpixel((0, 0)) == (200, 0, 0)  # the matching old frames did not count
+    assert clock.now == 2
+
+
+def test_wait_for_stable_accepts_a_key_that_changed_nothing() -> None:
+    old = solid((90, 90, 90))
+    source, clock = ScriptedSource([old] * 100), FakeClock()
+    wait_for_stable(
+        source,
+        interval=0.5,
+        changed_from=signature(old),
+        react_timeout=1.2,
+        sleep=clock.sleep,
+        clock=clock,
+    )
+    assert clock.now == 1.5  # gave the TV 1.2 s, then took the unchanged screen as settled
+
+
+def test_wait_for_stable_sees_through_pauses_while_a_page_draws() -> None:
+    """A Roku TV draws the home screen in bursts: background, a pause, then the tiles."""
+    background, tiles = solid((0, 90, 90)), solid((200, 200, 0))
+    frames = [background] * 3 + [tiles] * 5
+    source, clock = ScriptedSource(frames), FakeClock()
+    result = wait_for_stable(source, interval=0.25, quiet=0.8, sleep=clock.sleep, clock=clock)
+    assert result.getpixel((0, 0)) == (200, 200, 0)
+    assert clock.now == 1.75  # the tiles came at 0.75 s, then 0.8 s (rounded up) of quiet
+
+
+def test_wait_for_stable_does_not_settle_on_black() -> None:
+    black, app = solid((0, 0, 0)), solid((120, 0, 0))
+    source, clock = ScriptedSource([black] * 4 + [app] * 3), FakeClock()
+    result = wait_for_stable(source, interval=0.5, sleep=clock.sleep, clock=clock)
+    assert result.getpixel((0, 0)) == (120, 0, 0)

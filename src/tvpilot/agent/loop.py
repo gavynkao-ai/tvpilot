@@ -35,8 +35,11 @@ T = TypeVar("T", bound=BaseModel)
 class AgentSettings:
     max_steps: int = 15
     key_delay: float = 0.4  # seconds between keys pressed in one turn
-    settle_timeout: float = 5.0  # max seconds to wait for the screen to stop changing
+    # Max seconds to wait for the screen to stop changing. A Roku TV's menus settle within
+    # about 2.5 s; playing video never does, so every turn on it waits this long.
+    settle_timeout: float = 3.0
     settle_interval: float = 0.3
+    settle_quiet: float = 0.6  # seconds without change before the screen counts as settled
     max_unchanged: int = 4  # give up after this many turns in a row with no visible change
     history_turns: int = 8  # previous turns included in each prompt
     max_tokens: int = 150_000  # token budget for one goal
@@ -121,7 +124,7 @@ class VisionAgent:
         if self._should_stop():
             return False, "stopped"
         started = self._clock()
-        frame = self._stable_frame()
+        frame = self._stable_frame(state.previous if state.pressed_last else None)
         current = signature(frame)
         notes: list[str] = []
         if (
@@ -206,12 +209,15 @@ class VisionAgent:
         )
         return self._finish(result, verdict.passed, verdict.reason)
 
-    def _stable_frame(self) -> Image.Image:
+    def _stable_frame(self, before: Image.Image | None = None) -> Image.Image:
+        """The screen once it stops changing; ``before`` is the signature it had before a key."""
         s = self.settings
         return wait_for_stable(
             self.screen,
             timeout=s.settle_timeout,
             interval=s.settle_interval,
+            quiet=s.settle_quiet,
+            changed_from=before,
             sleep=self._sleep,
             clock=self._clock,
         )

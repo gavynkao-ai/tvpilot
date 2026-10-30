@@ -35,7 +35,13 @@ from tvpilot.devices.simulator import SimulatedTV
 from tvpilot.generate import GenerationError, Style, generate_spec, spec_from_events
 from tvpilot.issues import WatchSettings
 from tvpilot.llm.base import LLMError, ManagedModel
-from tvpilot.llm.config import SETUP_HINT, ModelSettings, build_model, resolve_settings
+from tvpilot.llm.config import (
+    SETUP_HINT,
+    ModelSettings,
+    build_model,
+    fetch_models,
+    resolve_settings,
+)
 from tvpilot.record import Recorder
 from tvpilot.report import render_report
 from tvpilot.spec import (
@@ -49,6 +55,7 @@ from tvpilot.spec import (
     parse_spec,
 )
 from tvpilot.spec.models import GoalStep
+from tvpilot.spec.runner import SETTLE_QUIET, SIM_SETTLE_QUIET
 from tvpilot.video.frames import FrameError, FrameSource, encode_jpeg
 from tvpilot.video.shared import LatestFrame
 from tvpilot.web.issues import Issues, add_issue_routes
@@ -57,8 +64,9 @@ from tvpilot.web.logs import LogRegistry, add_log_routes
 from tvpilot.web.settings import add_settings_routes
 
 STATIC_DIR = Path(__file__).parent / "static"
-STREAM_FPS = 8
+STREAM_FPS = 25  # at most, for sources without a shared reader; each new frame is sent once
 STREAM_WIDTH = 960
+STREAM_QUALITY = 60  # the live view favors smoothness; models and reports get sharper frames
 THUMBNAIL_WIDTH = 320
 TOKEN_COOKIE = "tvpilot_token"
 SKIPPED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
@@ -94,6 +102,7 @@ class WebState:
     simulator: SimulatedTV | None = None  # with --device sim: offers its debug console
     model_settings: ModelSettings | None = None  # entered in the web UI; wins over the rest
     build_model: Callable[[ModelSettings], ManagedModel] = build_model
+    list_models: Callable[[ModelSettings], list[str]] = fetch_models
     issues: Issues | None = None  # patterns, issues, and the watcher (``--data-dir``)
     watch_settings: WatchSettings | None = None
     closing: threading.Event = field(default_factory=threading.Event)  # the server is stopping
@@ -184,6 +193,9 @@ def create_app(state: WebState) -> FastAPI:
             "version": __version__,
             "device": state.device_label,
             "has_screen": state.screen is not None,
+            "screen_fps": (
+                round(state.screen.rate, 1) if isinstance(state.screen, LatestFrame) else None
+            ),
             "job": job.to_dict() if job else None,
             "recording": state.recorder is not None,
             "model_configured": resolve_settings(override=state.model_settings) is not None,
@@ -215,10 +227,12 @@ def _add_screen_routes(app: FastAPI, state: WebState) -> None:
 
         async def frames() -> AsyncIterator[bytes]:
             sent = 0
+            number = -1
             while not limit or sent < limit:
                 if state.closing.is_set() or await request.is_disconnected():
                     break
-                jpeg = await asyncio.to_thread(_frame_jpeg, state, live=True)
+                started = time.monotonic()
+                number, jpeg = await asyncio.to_thread(_stream_frame, state, number)
                 yield (
                     b"--frame\r\nContent-Type: image/jpeg\r\n"
                     + f"Content-Length: {len(jpeg)}\r\n\r\n".encode()
@@ -226,7 +240,11 @@ def _add_screen_routes(app: FastAPI, state: WebState) -> None:
                     + b"\r\n"
                 )
                 sent += 1
-                await asyncio.sleep(1 / STREAM_FPS)
+                if not isinstance(state.screen, LatestFrame):
+                    await asyncio.sleep(max(0.0, 1 / STREAM_FPS - (time.monotonic() - started)))
+                # With a shared reader, waiting for its next frame already sets the pace. A
+                # short sleep would be worse than none: on Windows it lasts a whole 15.6 ms
+                # timer tick, which halved the frame rate.
 
         return StreamingResponse(frames(), media_type="multipart/x-mixed-replace; boundary=frame")
 
@@ -495,6 +513,18 @@ def _frame_jpeg(state: WebState, *, live: bool = False) -> bytes:
     return encode_jpeg(frame, max_width=STREAM_WIDTH, quality=75)
 
 
+def _stream_frame(state: WebState, after: int) -> tuple[int, bytes]:
+    """The next live-view frame after frame ``after``, quickly encoded, with its number."""
+    screen = state.screen
+    if not isinstance(screen, LatestFrame):
+        return after + 1, _frame_jpeg(state, live=True)
+    try:
+        number, frame = screen.newer(after, timeout=1.0)
+    except FrameError as e:
+        raise HTTPException(503, str(e)) from e
+    return number, encode_jpeg(frame, max_width=STREAM_WIDTH, quality=STREAM_QUALITY, fast=True)
+
+
 def _screenshot_for_model(state: WebState) -> bytes | None:
     if state.screen is None:
         return None
@@ -608,6 +638,7 @@ def _run_job(state: WebState, spec: TestSpec) -> JobBody:
                 logs=state.logs.sessions(),
                 on_step=lambda step: publish(_step_event(step)),
                 should_stop=job.stop_requested.is_set,
+                settle_quiet=SIM_SETTLE_QUIET if state.simulator else SETTLE_QUIET,
                 sleep=state.sleep,
             ).run(spec)
         finally:

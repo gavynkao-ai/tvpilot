@@ -5,8 +5,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Capture cards on Windows: the `capture` extra installs the full `opencv-python` there (the
+  headless build's Media Foundation backend cannot open cameras), Media Foundation's slow
+  hardware transforms are turned off (opening went from ~27 s to ~1 s), and TVPilot tries Media
+  Foundation first, then DirectShow, passing over a backend that shows only black.
+- Smoother live view: about 28 frames a second with a capture card instead of 4. A steady reader
+  no longer drops every other frame, each new frame is sent once (JPEG quality 60, encoded with
+  OpenCV when it is loaded), and short waits that Windows stretches to a 15.6 ms timer tick are
+  skipped. `/api/status` reports the screen's frame rate.
+- Roku requests wait up to 10 s: some TVs answer a Home keypress only after about 5 s.
+- Fixes from testing on a TCL Roku TV:
+  - A Roku TV that briefly refuses connections (it does while reloading its home screen) is
+    tried again for up to about 8 s. A keypress whose answer timed out is not sent again,
+    since the TV may have acted on it.
+  - The home screen counts as the home screen on newer Roku OS, which reports it as the
+    "Roku Dynamic Menu" channel (`type="home"`).
+  - After a keypress, screen checks wait up to 1.2 s for the TV to start redrawing. Two frames
+    of the old screen no longer count as settled, which could show the agent the screen from
+    before its keys and make it press them again.
+  - A screen counts as settled only after it stops changing for a moment (0.6 s for the
+    agent, 0.8 s for specs) and is not black, because a real TV draws a page in bursts. The
+    agent waits at most 3 s instead of 5 s, which is what each turn costs while video plays.
+  - When the model asks for more than 5 keys in one turn, the agent presses the first 5
+    instead of failing the goal.
+
 ### Changed
 
+- Steps that send keys (`press`, `launch`, `type`) end once the screen has reacted and settled
+  (at most 4 s), when a screen is available. The next step no longer sends keys while a page
+  is still loading, and report screenshots show the result instead of the screen before it.
+- `assert_app` keeps checking for up to `timeout` seconds (default 5), since a TV reports the
+  new app a moment after the key, and `assert_app: home` expects the home screen.
 - Spec generation places the measured waits itself, right after the keys that caused loading,
   and keyframes exclude loading animations, so checkpoints describe settled screens.
 - Screen-change detection counts changed pixels instead of averaging the difference, so small
@@ -24,6 +55,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   OpenAI-compatible endpoint), enter the model and API key, and test it with an image. The key
   is never sent back to the page; "Remember on this computer" saves it in the user's config
   folder (outside the project), where the CLI finds it too. Environment variables still win.
+  The model is chosen from a menu of the provider's models (`GET /models`), leaving out models
+  that cannot read screenshots (speech, image or music generation, embeddings, real-time
+  audio); "Other" takes any name.
 - English and Traditional Chinese in the web UI, switched from the top bar; the choice is
   remembered, and the browser's language is used the first time.
 - Debug logs from UART (serial), Telnet, and SSH consoles: a Logs tab in the web UI (several

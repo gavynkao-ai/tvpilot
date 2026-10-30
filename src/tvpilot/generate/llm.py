@@ -31,7 +31,7 @@ exactly one action key, plus optional "name" (a short label):
   {"wait": seconds}
   {"type": "text"}                    on-screen keyboard text
   {"launch": "app name or id"}
-  {"assert_app": "app name or id"}    the app in the foreground
+  {"assert_app": "app name or id"}    the app in the foreground ("home" for the home screen)
   {"goal": "what to achieve"}         a vision agent navigates; optional "max_steps": int
   {"assert_screen": "statement"}      a vision model checks the statement against the screen
 KEY is one of: Home, Back, Select, Up, Down, Left, Right, Play, Rev, Fwd, InstantReplay, Info,

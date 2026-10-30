@@ -204,7 +204,7 @@ def test_parse_reply_tolerates_fences_and_prose() -> None:
     [
         ({"observation": "", "reasoning": "", "action": "jump"}, "action: Input should be"),
         ({"observation": "", "reasoning": "", "action": "press"}, "'press' needs 1 to 5 keys"),
-        ({**press("Up"), "keys": ["Up"] * 6}, "'press' needs 1 to 5 keys"),
+        ({**press("Up"), "keys": ["Down"] * 6 + ["PowerOff"]}, "keys not allowed: PowerOff"),
         (press("Teleport"), "unknown remote key"),
         (press("InputHDMI1"), "keys not allowed: InputHDMI1"),
         ({**finish("wait"), "seconds": 0}, "'wait' needs seconds"),
@@ -216,6 +216,11 @@ def test_parse_reply_rejects_bad_actions(reply: dict[str, Any], error: str) -> N
 
     with pytest.raises(ValueError, match=error):
         parse_reply(json.dumps(reply), AgentAction)
+
+
+def test_too_many_keys_presses_the_first_five() -> None:
+    action = AgentAction(observation="", reasoning="", action="press", keys=["Down"] * 7)
+    assert action.keys == ["Down"] * 5
 
 
 def test_action_keys_are_normalized() -> None:

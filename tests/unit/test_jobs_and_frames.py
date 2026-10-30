@@ -133,3 +133,37 @@ def test_errors_surface_only_without_a_good_frame() -> None:
         source.fail = True
         time.sleep(0.05)
         assert running.capture() is not None  # keeps serving the last good frame
+
+
+def test_newer_hands_each_frame_once() -> None:
+    source = Counter()
+    assert LatestFrame(source).newer(-1)[0] == 1  # without a thread: a fresh read
+    with LatestFrame(source, fps=100) as shared:
+        first, _ = shared.newer(-1)
+        second, image = shared.newer(first)
+        assert second > first
+        level = image.getpixel((0, 0))
+        assert isinstance(level, int)
+        assert level >= second
+        assert shared.frame_number >= second
+
+
+def test_frame_loop_keeps_its_rate_when_reads_are_slow() -> None:
+    class Slow(Counter):
+        def capture(self) -> Image.Image:
+            time.sleep(0.02)  # like a capture card waiting for the next frame
+            return super().capture()
+
+    source = Slow()
+    with LatestFrame(source, fps=25):  # 40 ms per frame, of which reading takes 20
+        time.sleep(0.5)
+    assert source.count >= 10  # waiting a full period after each read would give about 8
+
+
+def test_reader_reports_its_frame_rate() -> None:
+    source = Counter()
+    shared = LatestFrame(source, fps=50)
+    assert shared.rate == 0.0
+    with shared:
+        time.sleep(0.4)
+        assert 10 < shared.rate < 80

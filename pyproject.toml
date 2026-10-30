@@ -30,7 +30,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-capture = ["opencv-python-headless>=4.10"]
+capture = [
+    # The headless wheel's Media Foundation backend cannot open cameras on Windows.
+    "opencv-python>=4.10; sys_platform == 'win32'",
+    "opencv-python-headless>=4.10; sys_platform != 'win32'",
+]
 serial = ["pyserial>=3.5"]
 ssh = ["paramiko>=3.4"]
 

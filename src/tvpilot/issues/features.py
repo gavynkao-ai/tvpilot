@@ -12,6 +12,8 @@ from typing import Any
 
 from PIL import Image
 
+from tvpilot.video.opencv import import_cv2
+
 THUMBNAIL = (64, 36)  # 16:9, small enough to ignore noise and compression artifacts
 FLAT = 4.0  # gray-level standard deviation below which a screen is one flat color
 STRUCTURE_WEIGHT = 0.7  # the rest is color
@@ -23,10 +25,9 @@ class FeatureError(Exception):
 
 def _cv2() -> Any:
     try:
-        import cv2  # noqa: PLC0415 - optional dependency
+        return import_cv2("issue detection")
     except ImportError as e:
-        raise FeatureError("issue detection needs OpenCV: pip install 'tvpilot[capture]'") from e
-    return cv2
+        raise FeatureError(str(e)) from e
 
 
 @dataclass(frozen=True)

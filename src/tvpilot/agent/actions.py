@@ -47,13 +47,15 @@ class AgentAction(BaseModel):
     @model_validator(mode="after")
     def _check_arguments(self) -> Self:
         if self.action == "press":
-            if not 1 <= len(self.keys) <= MAX_KEYS_PER_TURN:
+            if not self.keys:
                 raise ValueError(f"'press' needs 1 to {MAX_KEYS_PER_TURN} keys")
             keys = [normalize_key(key) for key in self.keys]
             not_allowed = [key for key in keys if key not in AGENT_KEYS]
             if not_allowed:
                 raise ValueError(f"keys not allowed: {', '.join(not_allowed)}")
-            self.keys = keys
+            # Models asked for at most 5 keys still send 6 or 7 to walk a long list. Pressing
+            # the first ones is safe: the next turn looks at the screen before going on.
+            self.keys = keys[:MAX_KEYS_PER_TURN]
         elif self.action == "wait" and not 0 < self.seconds <= MAX_WAIT_SECONDS:
             raise ValueError(f"'wait' needs seconds between 0 and {MAX_WAIT_SECONDS:g}")
         return self
@@ -81,7 +83,11 @@ ACTION_SCHEMA: dict[str, Any] = {
         "observation": {"type": "string"},
         "reasoning": {"type": "string"},
         "action": {"type": "string", "enum": ["press", "wait", "done", "fail"]},
-        "keys": {"type": "array", "items": {"type": "string", "enum": list(AGENT_KEYS)}},
+        "keys": {
+            "type": "array",
+            "items": {"type": "string", "enum": list(AGENT_KEYS)},
+            "maxItems": MAX_KEYS_PER_TURN,
+        },
         "seconds": {"type": "number"},
     },
     "required": ["observation", "reasoning", "action"],
