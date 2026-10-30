@@ -1,5 +1,6 @@
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -148,28 +149,27 @@ def test_newer_hands_each_frame_once() -> None:
         assert shared.frame_number >= second
 
 
-def test_frame_loop_keeps_its_rate_when_reads_are_slow() -> None:
+def test_frame_loop_keeps_its_rate_when_reads_are_slow(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [0.0]  # a fake clock, so the test does not depend on how busy the machine is
+
     class Slow(Counter):
         def capture(self) -> Image.Image:
-            time.sleep(0.02)  # like a capture card waiting for the next frame
+            now[0] += 0.02  # like a capture card waiting 20 ms for the next frame
             return super().capture()
 
-    shared = LatestFrame(Slow(), fps=25)  # 40 ms per frame, of which reading takes 20
+    monkeypatch.setattr("tvpilot.video.shared.time", SimpleNamespace(monotonic=lambda: now[0]))
+    shared = LatestFrame(Slow(), fps=25)  # 40 ms per frame
     waits: list[float] = []
-    stop_wait = shared._stop.wait
 
     def wait(timeout: float | None = None) -> bool:
-        if timeout is not None:
-            waits.append(timeout)
-        return stop_wait(timeout)
+        waits.append(timeout or 0.0)
+        if len(waits) >= 3:
+            shared._stop.set()
+        return shared._stop.is_set()
 
     shared._stop.wait = wait  # type: ignore[method-assign]
-    with shared:
-        time.sleep(0.3)
-    # Only the rest of each period is waited, never a full one (counting frames instead would
-    # depend on how busy the machine is).
-    assert waits
-    assert max(waits) < 0.035
+    shared._run()
+    assert waits == pytest.approx([0.02] * 3)  # only the rest of each period, not a full one
 
 
 def test_reader_reports_its_frame_rate() -> None:
