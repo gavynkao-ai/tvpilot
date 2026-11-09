@@ -85,15 +85,19 @@ function render() {
 
 // --- screen and remote -----------------------------------------------------------------------
 
+/** Show the live view, or the message that there is none; called again when the screen changes. */
 function startScreen(hasScreen) {
   const img = $("#screen");
+  img.hidden = !hasScreen;
+  $("#no-screen").hidden = hasScreen;
   if (!hasScreen) {
-    img.hidden = true;
-    $("#no-screen").hidden = false;
+    img.onerror = null;
+    img.removeAttribute("src");
     return;
   }
-  img.onerror = () => setTimeout(() => (img.src = `/api/stream.mjpg?t=${Date.now()}`), 2000);
-  img.src = "/api/stream.mjpg";
+  const load = () => (img.src = `/api/stream.mjpg?t=${Date.now()}`);
+  img.onerror = () => setTimeout(() => !img.hidden && load(), 2000);
+  load();
 }
 
 function flash(key) {
@@ -163,7 +167,11 @@ function setUpTabs() {
     }
   };
   tabs.forEach((tab, index) => {
-    tab.addEventListener("click", () => select(tab));
+    tab.addEventListener("click", () => {
+      select(tab);
+      // In terminal mode, opening the Logs tab is ready for typing at once.
+      if (tab.id === "tab-logs" && logs.terminal) logView().focus();
+    });
     tab.addEventListener("keydown", (event) => {
       const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
       if (!step) return;
@@ -386,6 +394,9 @@ function handle(event) {
     case "watch":
       loadWatch().catch(() => {});
       break;
+    case "connection":
+      showConnection(event.connection);
+      break;
     case "job_finished":
       state.busy = false;
       addResult(event);
@@ -559,6 +570,20 @@ const logs = {
   history: [],
   historyIndex: 0,
   portsLoaded: false,
+  heard: new Set(), // sessions that have sent at least one line of their own
+  // Keys typed on the log view go to the console. On unless turned off (remembered here).
+  terminal: localStorage.getItem("tvpilot.terminal") !== "off",
+  lastRow: null, // the newest row, which an "open" line continues
+  lastOpen: false,
+  typed: "", // keys not sent yet: typed while the previous request was on its way
+  sending: false,
+  pending: [], // stream messages not drawn yet (drawn once per animation frame)
+  frame: 0,
+  partialNode: null, // the element showing the partial line
+  lastPartial: null, // and what it showed, as the server sent it
+  socket: null, // WebSocket for keys typed in terminal mode (requests are the fallback)
+  predicted: "", // typed characters shown before the console's echo arrives
+  predictTimer: 0,
 };
 
 const logView = () => $("#log-view");
@@ -567,7 +592,11 @@ function logStatusText(session) {
   if (!session) return "";
   const labels = { connected: "connected", connecting: "connecting…", reconnecting: "reconnecting…", closed: "closed" };
   const status = labels[session.status] ? t(labels[session.status]) : session.status;
-  return `${session.label} · ${status}${session.error && session.status !== "connected" ? ` · ${session.error}` : ""}`;
+  let text = `${session.label} · ${status}${session.error && session.status !== "connected" ? ` · ${session.error}` : ""}`;
+  if (session.status === "connected" && !logs.heard.has(session.id)) {
+    text += ` · ${t("nothing received yet: the console may be quiet until something happens; press Enter below to wake it")}`;
+  }
+  return text;
 }
 
 function renderLogSessions() {
@@ -585,7 +614,15 @@ function renderLogSessions() {
   }
   const session = logs.sessions.find((s) => s.id === logs.current);
   $("#log-status").textContent = logStatusText(session);
-  for (const id of ["#log-clear", "#log-close", "#log-pause", "#log-input"]) $(id).disabled = !session;
+  for (const id of ["#log-clear", "#log-close", "#log-pause", "#log-input", "#log-terminal", "#log-newline"]) $(id).disabled = !session;
+  if (session?.newline) $("#log-newline").value = session.newline;
+  $("#log-serial").hidden = !session?.serial;
+  for (const id of ["#log-file", "#log-hex", "#log-find"]) $(id).disabled = !session;
+  $("#log-file").setAttribute("aria-pressed", String(Boolean(session?.file)));
+  $("#log-file").title = session?.file ? t("Saving to {path}", { path: session.file }) : t("Write every line to a file on this computer");
+  if (!session) setHex(false);
+  if (!session?.serial) toggleSerialPanel(false);
+  renderSavedCommands(session);
   $("#log-download").hidden = !session;
   if (session) $("#log-download").href = `/api/logs/${session.id}/download`;
   $("#tab-logs").textContent = logs.sessions.length ? t("Logs ({count})", { count: logs.sessions.length }) : t("Logs");
@@ -596,7 +633,8 @@ async function loadLogSessions(select = logs.current) {
   logs.sessions = data.sessions;
   $('#log-type option[value="sim"]').hidden = !data.simulator;
   const ids = logs.sessions.map((s) => s.id);
-  const next = ids.includes(select) ? select : (ids[0] ?? null);
+  // Show the newest session: one connected by hand, rather than the simulator's own console.
+  const next = ids.includes(select) ? select : (ids.at(-1) ?? null);
   if (next !== logs.current || !logs.stream) showLog(next);
   else renderLogSessions();
 }
@@ -605,17 +643,22 @@ function showLog(id) {
   logs.stream?.close();
   logs.stream = null;
   logs.current = id;
+  logs.lastRow = null;
+  logs.lastOpen = false;
+  logs.partialNode = null;
+  logs.lastPartial = null;
+  logs.pending = [];
+  logs.typed = "";
+  clearPrediction();
+  openKeySocket(id);
   logView().replaceChildren();
   if (id == null) {
     logView().append(el("div", { class: "log-empty muted", text: t("Connect a serial port, Telnet, or SSH console to see its log here.") }));
   } else {
     const source = new EventSource(`/api/logs/${id}/stream`);
     source.onmessage = (message) => {
-      const data = JSON.parse(message.data);
-      const session = logs.sessions.find((s) => s.id === id);
-      if (session) Object.assign(session, { status: data.status, error: data.error });
-      appendLogLines(data.lines);
-      renderLogSessions();
+      logs.pending.push(JSON.parse(message.data));
+      if (!logs.frame) logs.frame = requestAnimationFrame(() => drawPending(id));
     };
     logs.stream = source;
   }
@@ -628,25 +671,526 @@ function formatTime(seconds) {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`;
 }
 
+// The xterm 256-color palette: 16 named colors (CSS classes), a 6x6x6 cube, and 24 grays.
+function xterm256(n) {
+  if (n < 16) return null;
+  if (n >= 232) {
+    const gray = 8 + (n - 232) * 10;
+    return `rgb(${gray},${gray},${gray})`;
+  }
+  const level = (v) => (v ? 55 + v * 40 : 0);
+  const i = n - 16;
+  return `rgb(${level(Math.floor(i / 36))},${level(Math.floor(i / 6) % 6)},${level(i % 6)})`;
+}
+
+/** Colored text from the server's spans: [text, "1 31 44"] pieces of SGR parameters. */
+function styledText(text, spans) {
+  if (!spans?.length) return document.createTextNode(text);
+  const fragment = document.createDocumentFragment();
+  for (const [piece, style] of spans) {
+    if (!style) {
+      fragment.append(piece);
+      continue;
+    }
+    const span = el("span", { text: piece });
+    for (const token of style.split(" ")) {
+      const extended = token.match(/^(38|48);(?:5;(\d+)|2;(\d+);(\d+);(\d+))$/);
+      if (extended) {
+        const [, which, index, r, g, b] = extended;
+        const named = index != null && Number(index) < 16 ? Number(index) : null;
+        const color = index != null ? xterm256(Number(index)) : `rgb(${r},${g},${b})`;
+        if (named != null) span.classList.add(`${which === "38" ? "fg" : "bg"}-${named < 8 ? (which === "38" ? 30 : 40) + named : (which === "38" ? 82 : 92) + named}`);
+        else span.style[which === "38" ? "color" : "backgroundColor"] = color;
+      } else if (token === "7") {
+        span.style.filter = "invert(1)";
+      } else if (/^[1-4]$/.test(token)) {
+        span.classList.add(`sgr-${token}`);
+      } else if (/^(3|9)\d$/.test(token)) {
+        span.classList.add(`fg-${token}`);
+      } else if (/^(4|10)\d$/.test(token)) {
+        span.classList.add(`bg-${token}`);
+      }
+    }
+    fragment.append(span);
+  }
+  return fragment;
+}
+
+/** Draw the stream messages that arrived since the last frame, with one layout and scroll. */
+function drawPending(id) {
+  logs.frame = 0;
+  const batch = logs.pending;
+  logs.pending = [];
+  if (id !== logs.current || !batch.length) return;
+  const session = logs.sessions.find((s) => s.id === id);
+  let changed = false;
+  const last = batch[batch.length - 1];
+  if (session && (session.status !== last.status || session.error !== last.error)) {
+    Object.assign(session, { status: last.status, error: last.error });
+    changed = true;
+  }
+  if (!logs.heard.has(id) && batch.some((m) => m.lines.some((line) => line.kind === "rx") || m.partial?.text)) {
+    logs.heard.add(id);
+    changed = true;
+  }
+  const before = logs.lastPartial;
+  appendLogLines(batch.flatMap((m) => m.lines));
+  if (batch.some((m) => m.lines.length)) clearPrediction(); // a line ended: start over
+  else confirmPrediction(before, last.partial);
+  showPartial(last.partial);
+  if (changed) renderLogSessions(); // rebuilding the bar on every echoed key made typing lag
+  scrollToEnd();
+}
+
+function scrollToEnd() {
+  if (!logs.paused) logView().scrollTop = logView().scrollHeight;
+}
+
 function appendLogLines(lines) {
   if (!lines.length) return;
   const view = logView();
   view.querySelector(".log-empty")?.remove();
+  logs.partialNode?.remove();
+  logs.partialNode = null;
   const fragment = document.createDocumentFragment();
   for (const line of lines) {
+    if (logs.lastOpen && line.kind === "rx" && logs.lastRow) {
+      // The console had not ended the previous line: this continues it on the same row.
+      logs.lastRow.lastElementChild.append(styledText(line.text, line.spans));
+      logs.lastRow.dataset.text += line.text;
+      markRow(logs.lastRow);
+      logs.lastOpen = Boolean(line.open);
+      continue;
+    }
     let kind = line.kind;
     if (kind === "rx" && LOG_ALERT.test(line.text)) kind = "rx alert";
     else if (kind === "rx" && LOG_WARN.test(line.text)) kind = "rx warn";
     const prefix = { tx: "> ", info: "-- " }[line.kind] ?? "";
-    const row = el("div", { class: `log-line ${kind}` }, el("span", { class: "t", text: formatTime(line.time) }), el("span", { text: prefix + line.text }));
+    const body = el("span", {}, prefix, styledText(line.text, line.spans));
+    const row = el("div", { class: `log-line ${kind}` }, el("span", { class: "t", text: formatTime(line.time) }), body);
     row.dataset.text = line.text;
     row.hidden = logs.match ? !logs.match(line.text) : false;
+    markRow(row);
     fragment.append(row);
+    logs.lastRow = row;
+    logs.lastOpen = line.kind === "rx" && Boolean(line.open);
   }
   view.append(fragment);
   const extra = view.childElementCount - MAX_LOG_LINES;
   for (let i = 0; i < extra; i++) view.firstElementChild.remove();
-  if (!logs.paused) view.scrollTop = view.scrollHeight;
+}
+
+/** The text the console has drawn on the line it has not ended (a prompt, typed keys). */
+function showPartial(partial) {
+  logs.lastPartial = partial;
+  const view = logView();
+  logs.partialNode?.remove();
+  logs.partialNode = null;
+  const text = partial?.text ?? "";
+  if (!text && !logs.terminal && !logs.predicted) return;
+  const predicted = logs.predicted ? el("span", { class: "predicted", text: logs.predicted }) : null;
+  const piece = el("span", { class: "partial" }, styledText(text, partial?.spans), predicted, logs.terminal ? el("span", { class: "cursor" }) : null);
+  if (logs.lastOpen && logs.lastRow && !logs.lastRow.hidden) {
+    logs.lastRow.lastElementChild.append(piece);
+    logs.partialNode = piece;
+  } else {
+    view.querySelector(".log-empty")?.remove();
+    logs.partialNode = el("div", { class: "log-line rx partial" }, el("span", { class: "t", text: formatTime(Date.now() / 1000) }), piece);
+    view.append(logs.partialNode);
+  }
+}
+
+const NEWLINE_BYTES = { cr: "\r", lf: "\n", crlf: "\r\n" };
+// Backspace sends BS (^H) by default, as in Tera Term: a TV console that wants DEL is rarer
+// than one that echoes DEL as "^?". The choice is kept in this browser.
+const BACKSPACE = { bs: "\x08", del: "\x7f" };
+let backspace = localStorage.getItem("tvpilot.backspace") === "del" ? "del" : "bs";
+const KEY_SEQUENCES = {
+  Tab: "\t",
+  Escape: "\x1b",
+  ArrowUp: "\x1b[A",
+  ArrowDown: "\x1b[B",
+  ArrowRight: "\x1b[C",
+  ArrowLeft: "\x1b[D",
+  Home: "\x1b[H",
+  End: "\x1b[F",
+  Insert: "\x1b[2~",
+  Delete: "\x1b[3~",
+  PageUp: "\x1b[5~",
+  PageDown: "\x1b[6~",
+  F1: "\x1bOP",
+  F2: "\x1bOQ",
+  F3: "\x1bOR",
+  F4: "\x1bOS",
+};
+
+/** What a key sends, as a VT100-style terminal does; null to leave it to the browser. */
+function keySequence(event) {
+  if (event.metaKey) return null;
+  const selection = window.getSelection()?.toString();
+  if (event.ctrlKey && (event.key === "c" || event.key === "C") && selection) return null; // copy
+  if (event.ctrlKey && (event.key === "v" || event.key === "V" || event.shiftKey)) return null; // paste, Ctrl+Shift+C/V
+  if (event.key === "Enter") return NEWLINE_BYTES[$("#log-newline").value] ?? "\r";
+  if (event.key === "Backspace") return BACKSPACE[backspace];
+  if (KEY_SEQUENCES[event.key]) return KEY_SEQUENCES[event.key];
+  if (event.ctrlKey && !event.altKey && event.key.length === 1) {
+    const code = event.key.toUpperCase().charCodeAt(0);
+    if (code >= 64 && code <= 95) return String.fromCharCode(code - 64); // Ctrl+A..Z, [ \ ] ^ _
+    if (event.key === " ") return "\x00";
+    return null;
+  }
+  if (event.key.length === 1) return event.altKey ? `\x1b${event.key}` : event.key;
+  return null;
+}
+
+function typeToConsole(data) {
+  if (logs.current == null || !data) return;
+  predict(data);
+  if (logs.socket?.readyState === WebSocket.OPEN) {
+    logs.socket.send(data);
+    return;
+  }
+  logs.typed += data;
+  if (!logs.sending) sendTyped(logs.current);
+}
+
+/** One WebSocket per shown session carries the keys: no request (and no wait) per key. */
+function openKeySocket(id) {
+  logs.socket?.close();
+  logs.socket = null;
+  if (id == null || !("WebSocket" in window)) return;
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  const socket = new WebSocket(`${scheme}://${location.host}/api/logs/${id}/terminal`);
+  socket.onmessage = (message) => {
+    const data = JSON.parse(message.data);
+    if (data.error) toast(data.error);
+  };
+  socket.onclose = () => {
+    if (logs.socket !== socket) return;
+    logs.socket = null; // keys go as requests until it reconnects
+    setTimeout(() => logs.current === id && !logs.socket && openKeySocket(id), 2000);
+  };
+  logs.socket = socket;
+}
+
+// --- predictive echo: show typed characters at once, until the console's echo replaces them
+
+const SECRET_PROMPT = /pass(word|wd|phrase)?|pin\b|secret/i;
+const PREDICTION_TIMEOUT = 1000; // ms; a console that does not echo (a password) drops them
+
+function clearPrediction() {
+  logs.predicted = "";
+  clearTimeout(logs.predictTimer);
+}
+
+function predict(data) {
+  const printable = /^[^\x00-\x1f\x7f]+$/.test(data);
+  const prompt = logs.lastPartial?.text ?? "";
+  if (!logs.terminal || !printable || SECRET_PROMPT.test(prompt)) {
+    if (logs.predicted) {
+      clearPrediction();
+      redrawPartial();
+    }
+    return;
+  }
+  logs.predicted += data;
+  clearTimeout(logs.predictTimer);
+  logs.predictTimer = setTimeout(() => {
+    clearPrediction();
+    redrawPartial();
+  }, PREDICTION_TIMEOUT);
+  redrawPartial();
+}
+
+/** Drop the predicted characters the console has now echoed (all of them on a mismatch). */
+function confirmPrediction(before, after) {
+  if (!logs.predicted) return;
+  const old = before?.text ?? "";
+  const now = after?.text ?? "";
+  const grown = now.startsWith(old) ? now.slice(old.length) : null;
+  if (grown != null && logs.predicted.startsWith(grown)) logs.predicted = logs.predicted.slice(grown.length);
+  else clearPrediction();
+  if (!logs.predicted) clearTimeout(logs.predictTimer);
+}
+
+function redrawPartial() {
+  showPartial(logs.lastPartial);
+  scrollToEnd();
+}
+
+/** Send what was typed; keys that arrive meanwhile wait and go in one request after it. */
+async function sendTyped(id) {
+  logs.sending = true;
+  while (logs.typed) {
+    const data = logs.typed.slice(0, 8192);
+    logs.typed = logs.typed.slice(data.length);
+    await post(`/api/logs/${id}/write`, { data }).catch((e) => toast(e.message));
+  }
+  logs.sending = false;
+}
+
+// --- finding, highlighting, saving, and hex
+
+const HIGHLIGHT_KEY = "tvpilot.highlights";
+const finder = { test: null, rows: [], index: -1 };
+let highlights = [];
+try {
+  highlights = JSON.parse(localStorage.getItem(HIGHLIGHT_KEY) || "[]");
+} catch {
+  highlights = [];
+}
+
+/** A test for "text" (any case) or "/regex/flags"; null when empty or not a valid regex. */
+function textTest(text) {
+  if (!text) return null;
+  const regex = text.match(/^\/(.+)\/([a-z]*)$/);
+  if (regex) {
+    try {
+      const pattern = new RegExp(regex[1], regex[2] || "i");
+      return (line) => pattern.test(line);
+    } catch {
+      return null;
+    }
+  }
+  const needle = text.toLowerCase();
+  return (line) => line.toLowerCase().includes(needle);
+}
+
+/** Color a row by the first highlight it matches, and mark it when it matches the search. */
+function markRow(row) {
+  const text = row.dataset.text ?? "";
+  const rule = highlightTests.find((h) => h.test?.(text));
+  row.classList.toggle("marked", Boolean(rule));
+  if (rule) row.style.setProperty("--mark", rule.color);
+  else row.style.removeProperty("--mark");
+  row.classList.toggle("found", Boolean(finder.test?.(text)));
+}
+
+// Compiled once per change: rows are marked as fast as a busy UART prints them.
+let highlightTests = [];
+function compileHighlights() {
+  highlightTests = highlights.map((h) => ({ test: textTest(h.text), color: h.color }));
+}
+
+function remarkAll() {
+  for (const row of logView().querySelectorAll(".log-line")) markRow(row);
+}
+
+function runFind(step = 0) {
+  const text = $("#log-find").value.trim();
+  finder.test = textTest(text);
+  $("#log-find").classList.toggle("invalid", Boolean(text) && !finder.test);
+  remarkAll();
+  finder.rows = [...logView().querySelectorAll(".log-line.found:not([hidden])")];
+  logView().querySelector(".log-line.current")?.classList.remove("current");
+  if (!finder.rows.length) {
+    finder.index = -1;
+    $("#log-find-count").textContent = text ? t("no match") : "";
+    return;
+  }
+  if (step === 0) finder.index = finder.rows.length - 1; // a new search starts at the newest
+  else finder.index = (Math.max(finder.index, 0) + step + finder.rows.length) % finder.rows.length;
+  const row = finder.rows[finder.index];
+  row.classList.add("current");
+  row.scrollIntoView({ block: "center" });
+  if (!logs.paused) $("#log-pause").click(); // stay on the match instead of following new lines
+  $("#log-find-count").textContent = `${finder.index + 1}/${finder.rows.length}`;
+}
+
+function renderHighlights() {
+  const list = $("#highlight-list");
+  list.replaceChildren(
+    ...highlights.map((rule, i) => {
+      const remove = el("button", { class: "saved-edit", type: "button", title: t("Remove"), "aria-label": t("Remove"), text: "×" });
+      remove.addEventListener("click", () => {
+        highlights.splice(i, 1);
+        saveHighlights();
+      });
+      const swatch = el("span", { class: "swatch" });
+      swatch.style.background = rule.color;
+      return el("li", {}, swatch, rule.text, remove);
+    }),
+  );
+}
+
+function saveHighlights() {
+  localStorage.setItem(HIGHLIGHT_KEY, JSON.stringify(highlights));
+  compileHighlights();
+  renderHighlights();
+  remarkAll();
+}
+
+const hexView = { poll: null };
+
+function hexRows(bytes, offset) {
+  const rows = [];
+  for (let start = 0; start < bytes.length; start += 16) {
+    const chunk = bytes.slice(start, start + 16);
+    const hex = [...chunk].map((b) => b.toString(16).padStart(2, "0")).join(" ");
+    const text = [...chunk].map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : ".")).join("");
+    rows.push(`${(offset + start).toString(16).padStart(8, "0")}  ${hex.padEnd(47)}  |${text}|`);
+  }
+  return rows.join("\n");
+}
+
+async function refreshHex() {
+  if (logs.current == null) return;
+  try {
+    const result = await api(`/api/logs/${logs.current}/raw?limit=4096`);
+    const bytes = Uint8Array.from(atob(result.data), (c) => c.charCodeAt(0));
+    const view = $("#hex-view");
+    const atEnd = view.scrollTop + view.clientHeight >= view.scrollHeight - 4;
+    view.textContent = bytes.length ? hexRows(bytes, result.offset) : t("Nothing received yet.");
+    if (atEnd) view.scrollTop = view.scrollHeight;
+  } catch (error) {
+    $("#hex-view").textContent = error.message;
+  }
+}
+
+function setHex(on) {
+  $("#log-hex").setAttribute("aria-pressed", String(on));
+  $("#hex-view").hidden = !on;
+  clearInterval(hexView.poll);
+  hexView.poll = null;
+  if (on) {
+    refreshHex();
+    hexView.poll = setInterval(refreshHex, 1000);
+  }
+}
+
+function setUpLogTools() {
+  $("#log-find").addEventListener("input", () => runFind(0));
+  $("#log-find").addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    runFind(event.shiftKey ? -1 : 1);
+  });
+  $("#log-find-next").addEventListener("click", () => runFind(1));
+  $("#log-find-prev").addEventListener("click", () => runFind(-1));
+  $("#log-highlight").addEventListener("click", () => {
+    const open = $("#highlight-panel").hidden;
+    $("#highlight-panel").hidden = !open;
+    $("#log-highlight").setAttribute("aria-expanded", String(open));
+    renderHighlights();
+  });
+  $("#highlight-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const text = $("#highlight-text").value.trim();
+    if (!textTest(text)) return toast(t("Enter text, or a valid /regex/."));
+    highlights.push({ text, color: $("#highlight-color").value });
+    $("#highlight-text").value = "";
+    saveHighlights();
+  });
+  $("#log-file").addEventListener("click", async () => {
+    if (logs.current == null) return;
+    const on = $("#log-file").getAttribute("aria-pressed") !== "true";
+    try {
+      const info = await post(`/api/logs/${logs.current}/file`, { on });
+      if (info.file) toast(t("Saving to {path}", { path: info.file }));
+      await loadLogSessions();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  $("#log-hex").addEventListener("click", () => setHex($("#log-hex").getAttribute("aria-pressed") !== "true"));
+}
+
+// --- serial port controls
+
+const serialPanel = { poll: null, lines: null };
+
+function showSerial(info) {
+  const s = info.settings;
+  $("#serial-baud").value = s.baud;
+  $("#serial-bits").value = String(s.bits);
+  $("#serial-parity").value = s.parity;
+  $("#serial-stop").value = String(s.stop);
+  $("#serial-flow").value = s.flow;
+  showSerialLines(info.lines);
+}
+
+function showSerialLines(lines) {
+  serialPanel.lines = lines;
+  for (const name of ["dtr", "rts"]) {
+    const button = $(`#serial-${name}`);
+    button.disabled = !lines;
+    button.setAttribute("aria-pressed", String(Boolean(lines?.[name])));
+  }
+  $("#serial-break").disabled = !lines;
+  for (const lamp of document.querySelectorAll(".serial-lamps .lamp")) {
+    const value = lines?.[lamp.dataset.line];
+    lamp.classList.toggle("on", value === true);
+    lamp.classList.toggle("unknown", value == null);
+  }
+}
+
+async function refreshSerial(full = false) {
+  if (logs.current == null) return;
+  try {
+    const info = await api(`/api/logs/${logs.current}/serial`);
+    if (full) showSerial(info);
+    else showSerialLines(info.lines);
+  } catch {
+    toggleSerialPanel(false);
+  }
+}
+
+function toggleSerialPanel(open) {
+  $("#serial-panel").hidden = !open;
+  $("#log-serial").setAttribute("aria-expanded", String(open));
+  clearInterval(serialPanel.poll);
+  serialPanel.poll = null;
+  if (open) {
+    refreshSerial(true);
+    serialPanel.poll = setInterval(() => refreshSerial(), 1000); // the board's lines change
+  }
+}
+
+async function serialAction(path, body, message) {
+  if (logs.current == null) return;
+  try {
+    const result = await post(`/api/logs/${logs.current}/${path}`, body);
+    if (result.lines !== undefined) showSerialLines(result.lines);
+    if (message) toast(message);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+function setUpSerialPanel() {
+  $("#log-serial").addEventListener("click", () => toggleSerialPanel($("#serial-panel").hidden));
+  $("#serial-apply").addEventListener("click", async () => {
+    const body = {
+      baud: Number($("#serial-baud").value),
+      bits: Number($("#serial-bits").value),
+      parity: $("#serial-parity").value,
+      stop: Number($("#serial-stop").value),
+      flow: $("#serial-flow").value,
+    };
+    try {
+      const info = await api(`/api/logs/${logs.current}/serial`, { method: "PUT", body: JSON.stringify(body) });
+      showSerial(info);
+      toast(t("Now {label}", { label: info.label }));
+      await loadLogSessions();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  $("#serial-break").addEventListener("click", () => serialAction("break", { duration: 0.25 }, t("Break sent.")));
+  for (const name of ["dtr", "rts"]) {
+    $(`#serial-${name}`).addEventListener("click", () => serialAction("lines", { [name]: !serialPanel.lines?.[name] }));
+  }
+}
+
+function setTerminal(on, { focus = true } = {}) {
+  logs.terminal = on;
+  localStorage.setItem("tvpilot.terminal", on ? "on" : "off");
+  $("#log-terminal").setAttribute("aria-pressed", String(on));
+  logView().classList.toggle("terminal", on);
+  $("#log-terminal-hint").hidden = !on;
+  if (on && focus) logView().focus();
+  showPartial(logs.lastPartial);
+  scrollToEnd();
 }
 
 function setLogFilter(text) {
@@ -674,8 +1218,12 @@ function logSourceFromForm() {
   const value = (id) => $(id).value.trim();
   if (type === "sim") return "sim";
   if (type === "serial") {
-    if (!value("#log-port")) throw new Error(t("Choose a serial port."));
-    return `serial:${value("#log-port")}?baud=${$("#log-baud").value}`;
+    const port = $("#log-port").value === OTHER_PORT ? value("#log-port-other") : $("#log-port").value;
+    if (!port) throw new Error(t("Choose a serial port."));
+    const query = new URLSearchParams({ baud: $("#log-baud").value });
+    const extras = { bits: ["#log-bits", "8"], parity: ["#log-parity", "N"], stop: ["#log-stop", "1"], flow: ["#log-flow", "none"] };
+    for (const [name, [id, plain]] of Object.entries(extras)) if ($(id).value !== plain) query.set(name, $(id).value);
+    return `serial:${port}?${query}`;
   }
   const host = value("#log-host");
   if (!host) throw new Error(t("Enter the host."));
@@ -697,12 +1245,27 @@ function showLogFields() {
   $("#log-tcp-port").placeholder = type === "ssh" ? "22" : "23";
 }
 
-async function loadSerialPorts() {
-  if (logs.portsLoaded) return;
+const OTHER_PORT = "\0other"; // the "Other…" choice: type a port that was not found
+
+function showPortOther() {
+  $("#log-port-other").hidden = $("#log-port").value !== OTHER_PORT;
+}
+
+async function loadSerialPorts(again = false) {
+  if (logs.portsLoaded && !again) return;
   logs.portsLoaded = true;
+  const select = $("#log-port");
+  const chosen = select.value;
+  $("#log-port-scan").disabled = true;
   const ports = await api("/api/logs/ports").catch(() => []);
-  $("#log-ports").replaceChildren(...ports.map((port) => el("option", { value: port.device, text: port.description })));
-  if (ports.length && !$("#log-port").value) $("#log-port").value = ports[0].device;
+  $("#log-port-scan").disabled = false;
+  const label = (port) => (port.description ? `${port.device} — ${port.description}` : port.device);
+  select.replaceChildren(
+    ...ports.map((port) => el("option", { value: port.device, text: label(port) })),
+    el("option", { value: OTHER_PORT, text: ports.length ? t("Other (type a port)…") : t("No serial port found — type one…") }),
+  );
+  if ([...select.options].some((option) => option.value === chosen)) select.value = chosen;
+  showPortOther();
 }
 
 function toggleLogConnect(open) {
@@ -719,6 +1282,8 @@ function setUpLogs() {
   $("#log-connect-toggle").addEventListener("click", () => toggleLogConnect($("#log-connect").hidden));
   $("#log-connect-cancel").addEventListener("click", () => toggleLogConnect(false));
   $("#log-type").addEventListener("change", showLogFields);
+  $("#log-port").addEventListener("change", showPortOther);
+  $("#log-port-scan").addEventListener("click", () => loadSerialPorts(true));
   $("#log-connect").addEventListener("submit", async (event) => {
     event.preventDefault();
     try {
@@ -738,6 +1303,32 @@ function setUpLogs() {
   });
   $("#log-filter").addEventListener("input", (event) => setLogFilter(event.target.value.trim()));
   $("#log-times").addEventListener("change", (event) => logView().classList.toggle("no-times", !event.target.checked));
+  $("#log-terminal").addEventListener("click", () => setTerminal(!logs.terminal));
+  $("#log-backspace").value = backspace;
+  $("#log-backspace").addEventListener("change", (event) => {
+    backspace = event.target.value;
+    localStorage.setItem("tvpilot.backspace", backspace);
+    logView().focus();
+  });
+  setTerminal(logs.terminal, { focus: false }); // terminal mode is the default
+  $("#log-newline").addEventListener("change", async (event) => {
+    if (logs.current == null) return;
+    await api(`/api/logs/${logs.current}`, { method: "PATCH", body: JSON.stringify({ newline: event.target.value }) }).catch((e) => toast(e.message));
+    await loadLogSessions();
+  });
+  logView().addEventListener("keydown", (event) => {
+    if (!logs.terminal) return;
+    const data = keySequence(event);
+    if (data == null) return;
+    event.preventDefault();
+    typeToConsole(data);
+  });
+  logView().addEventListener("paste", (event) => {
+    if (!logs.terminal) return;
+    event.preventDefault();
+    const text = event.clipboardData?.getData("text") ?? "";
+    typeToConsole(text.replace(/\r?\n/g, NEWLINE_BYTES[$("#log-newline").value] ?? "\r"));
+  });
   $("#log-pause").addEventListener("click", () => {
     logs.paused = !logs.paused;
     $("#log-pause").textContent = logs.paused ? t("Resume") : t("Pause");
@@ -773,9 +1364,87 @@ function setUpLogs() {
   });
 }
 
+// --- saved commands ----------------------------------------------------------------------------
+
+const saved = { commands: [], editing: null, available: true };
+
+/** One button per saved command; they send to the session shown, once it is connected. */
+function renderSavedCommands(session) {
+  const bar = document.querySelector(".saved-bar");
+  bar.hidden = !saved.available;
+  if (!saved.available) return;
+  const connected = session?.status === "connected";
+  const buttons = saved.commands.map((command) => {
+    const run = el("button", { class: "chip", type: "button", title: command.text || t("(an empty line)"), text: command.name });
+    run.disabled = !connected;
+    run.addEventListener("click", () => runSavedCommand(command.name));
+    const label = t("Edit {name}", { name: command.name });
+    const edit = el("button", { class: "saved-edit", type: "button", title: label, "aria-label": label, text: "✎" });
+    edit.addEventListener("click", () => editSavedCommand(command));
+    return el("span", { class: "saved-command" }, run, edit);
+  });
+  if (!buttons.length) buttons.push(el("span", { class: "muted small", text: t("Commands you type often can be saved here as buttons.") }));
+  $("#saved-list").replaceChildren(...buttons);
+}
+
+async function runSavedCommand(name) {
+  if (logs.current == null) return;
+  await post(`/api/logs/${logs.current}/run`, { name }).catch((e) => toast(e.message));
+}
+
+function editSavedCommand(command) {
+  saved.editing = command?.name ?? null;
+  $("#saved-name").value = command?.name ?? "";
+  $("#saved-text").value = command ? command.text : $("#log-input").value;
+  $("#saved-delete").hidden = !command;
+  $("#saved-form").hidden = false;
+  $("#saved-name").focus();
+}
+
+function showSavedCommands(result) {
+  saved.commands = result.commands;
+  $("#saved-path").textContent = result.path;
+  renderLogSessions();
+}
+
+async function loadSavedCommands() {
+  try {
+    showSavedCommands(await api("/api/logs/commands"));
+  } catch {
+    saved.available = false; // saved commands are off
+    renderLogSessions();
+  }
+}
+
+function setUpSavedCommands() {
+  $("#saved-add").addEventListener("click", () => editSavedCommand(null));
+  $("#saved-cancel").addEventListener("click", () => ($("#saved-form").hidden = true));
+  $("#saved-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const body = { name: $("#saved-name").value.trim(), text: $("#saved-text").value, replace: saved.editing };
+    if (!body.name) return toast(t("Name the command first."));
+    try {
+      showSavedCommands(await api("/api/logs/commands", { method: "PUT", body: JSON.stringify(body) }));
+      $("#saved-form").hidden = true;
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  $("#saved-delete").addEventListener("click", async () => {
+    const name = saved.editing;
+    if (name == null || !window.confirm(t("Delete the saved command {name}?", { name }))) return;
+    try {
+      showSavedCommands(await api(`/api/logs/commands/${encodeURIComponent(name)}`, { method: "DELETE" }));
+      $("#saved-form").hidden = true;
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+}
+
 // --- issues ------------------------------------------------------------------------------------
 
-const watch = { running: false, patterns: [], issues: [], scores: {}, poll: null, available: true };
+const watch = { running: false, patterns: [], triggers: [], issues: [], scores: {}, poll: null, available: true };
 
 function formatDate(seconds) {
   return new Date(seconds * 1000).toLocaleString(language());
@@ -851,13 +1520,18 @@ function issueDetail(issue) {
   fetch(`/api/issues/${issue.id}/log.txt`)
     .then((response) => (response.ok ? response.text() : ""))
     .then((text) => (log.textContent = text || t("No debug log was open.")));
+  const screen = (caption) => el("figure", {}, el("img", { src: `/api/issues/${issue.id}/screen.jpg`, alt: caption }), el("figcaption", { text: caption }));
+  if (issue.kind === "log") {
+    // Raised by a log line: the screen at that moment, and the line (there is no sample).
+    return el("div", { class: "issue-detail" }, el("pre", { class: "trigger-line", text: issue.trigger }), screen(t("Screen when the line arrived")), log);
+  }
   return el(
     "div",
     { class: "issue-detail" },
     el(
       "div",
       { class: "compare" },
-      el("figure", {}, el("img", { src: `/api/issues/${issue.id}/screen.jpg`, alt: t("Screen") }), el("figcaption", { text: t("Screen") })),
+      screen(t("Screen")),
       el("figure", {}, el("img", { src: `/api/issues/${issue.id}/sample.jpg`, alt: t("Matched sample") }), el("figcaption", { text: t("Matched sample") })),
     ),
     log,
@@ -905,7 +1579,13 @@ function renderIssues() {
           el("span", { class: "name", text: `#${issue.number} ${issue.pattern_name}` }),
           el("span", { class: `status-chip ${issue.status}`, text: t(issue.status) }),
         ),
-        el("div", { class: "meta", text: t("{time} · similarity {score} · {lines} log lines", { time: formatDate(issue.created), score: issue.score.toFixed(2), lines: issue.log_lines }) }),
+        el("div", {
+          class: "meta",
+          text:
+            issue.kind === "log"
+              ? t("{time} · log: {line} · {lines} log lines", { time: formatDate(issue.created), line: issue.trigger, lines: issue.log_lines })
+              : t("{time} · similarity {score} · {lines} log lines", { time: formatDate(issue.created), score: issue.score.toFixed(2), lines: issue.log_lines }),
+        }),
         el("div", { class: "buttons" }, details, status, remove),
       ),
     );
@@ -916,6 +1596,43 @@ function renderIssues() {
 async function loadPatterns() {
   watch.patterns = await api("/api/patterns");
   renderPatterns();
+}
+
+function renderTriggers() {
+  const list = $("#trigger-list");
+  list.replaceChildren();
+  if (!watch.triggers.length) {
+    list.append(el("li", { class: "muted small", text: t("No log triggers yet.") }));
+    return;
+  }
+  for (const trigger of watch.triggers) {
+    const enabled = el("input", { type: "checkbox", title: t("Watch the log for this") });
+    enabled.checked = trigger.enabled;
+    enabled.addEventListener("change", () => changeTrigger(trigger.id, { enabled: enabled.checked }));
+    const remove = el("button", { class: "btn small danger", type: "button", text: t("Delete") });
+    remove.addEventListener("click", async () => {
+      if (!window.confirm(t("Delete the log trigger {name}?", { name: trigger.name }))) return;
+      await api(`/api/log-triggers/${trigger.id}`, { method: "DELETE" }).catch((e) => toast(e.message));
+      await loadTriggers();
+    });
+    list.append(
+      el("li", { class: `trigger${trigger.enabled ? "" : " off"}` }, enabled, el("span", { class: "name", text: trigger.name }), el("code", { text: `/${trigger.pattern}/i` }), remove),
+    );
+  }
+}
+
+async function changeTrigger(id, change) {
+  try {
+    await api(`/api/log-triggers/${id}`, { method: "PATCH", body: JSON.stringify(change) });
+  } catch (error) {
+    toast(error.message);
+  }
+  await loadTriggers();
+}
+
+async function loadTriggers() {
+  watch.triggers = await api("/api/log-triggers");
+  renderTriggers();
 }
 
 async function loadIssues() {
@@ -994,6 +1711,20 @@ function setUpIssues() {
       button.textContent = t("Upload");
     }
   });
+  $("#trigger-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const name = $("#trigger-name").value.trim();
+    const pattern = $("#trigger-pattern").value.trim();
+    if (!name) return toast(t("Name the problem first."));
+    if (!pattern) return toast(t("Enter the regular expression."));
+    try {
+      await post("/api/log-triggers", { name, pattern });
+      $("#trigger-form").reset();
+      await loadTriggers();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
   $("#pattern-from-screen").addEventListener("click", async () => {
     const name = $("#pattern-name").value.trim();
     if (!name) return toast(t("Name the problem first."));
@@ -1009,7 +1740,7 @@ function setUpIssues() {
 
 async function loadIssuesTab() {
   try {
-    await Promise.all([loadPatterns(), loadIssues(), loadWatch()]);
+    await Promise.all([loadPatterns(), loadTriggers(), loadIssues(), loadWatch()]);
   } catch {
     watch.available = false;
     $("#tab-issues").hidden = true; // issue detection is off on this server
@@ -1205,6 +1936,167 @@ function setUpModelSettings() {
   });
 }
 
+// --- connection: the TV and the screen ---------------------------------------------------------
+
+const connection = { info: null, cameras: null };
+const NO_SCREEN = "none";
+const SIMULATOR = "simulator";
+
+function screenLabel(label) {
+  if (label === NO_SCREEN) return t("no screen");
+  if (label === SIMULATOR) return t("the simulator");
+  const camera = label.match(/^camera (\d+)$/);
+  return camera ? t("camera {index}", { index: camera[1] }) : label;
+}
+
+function showConnection(info) {
+  const changed = connection.info?.screen !== info.screen || connection.info?.has_screen !== info.has_screen;
+  connection.info = info;
+  $("#device").textContent = info.device;
+  $("#screen-dot").classList.toggle("ok", info.has_screen);
+  $("#connection-button").title = t("TV: {device} · Screen: {screen}", { device: info.device, screen: screenLabel(info.screen) });
+  $("#screen-source").textContent = t("Screen: {screen}", { screen: screenLabel(info.screen) });
+  if (changed) startScreen(info.has_screen);
+  if ($("#connection-dialog").open) fillScreenSelect();
+}
+
+function showConnectionResult(kind, text) {
+  const result = $("#connection-result");
+  result.className = `model-result ${kind}`;
+  result.textContent = text;
+}
+
+/** The screen menu: none, the simulator's picture (with the simulator), and the cameras found. */
+function fillScreenSelect() {
+  const info = connection.info;
+  const cameras = connection.cameras ?? [];
+  const options = [el("option", { value: NO_SCREEN, text: t("No screen") })];
+  if (info.device === "sim" && info.simulator_available) options.push(el("option", { value: SIMULATOR, text: t("Simulator picture") }));
+  for (const camera of cameras) {
+    let text = t("Camera {index}", { index: camera.index });
+    if (camera.width) text += ` · ${camera.width}×${camera.height}`;
+    if (camera.blank) text += ` · ${t("black (no signal?)")}`;
+    if (camera.in_use) text += ` · ${t("in use")}`;
+    options.push(el("option", { value: `camera ${camera.index}`, text }));
+  }
+  if (!options.some((option) => option.value === info.screen)) {
+    const suffix = info.camera != null ? ` · ${t("in use")}` : "";
+    options.push(el("option", { value: info.screen, text: screenLabel(info.screen) + suffix }));
+  }
+  const select = $("#screen-select");
+  select.replaceChildren(...options);
+  select.value = info.screen;
+  showPreview();
+}
+
+function showPreview() {
+  const value = $("#screen-select").value;
+  const camera = (connection.cameras ?? []).find((c) => `camera ${c.index}` === value);
+  const preview = $("#screen-preview");
+  preview.hidden = !camera?.preview;
+  if (camera?.preview) preview.src = camera.preview;
+}
+
+async function scanCameras() {
+  $("#screen-scan").disabled = true;
+  showConnectionResult("", t("Looking for cameras… (a camera's light may blink)"));
+  try {
+    connection.cameras = await api("/api/connection/cameras");
+    const count = connection.cameras.length;
+    showConnectionResult(
+      count ? "ok" : "",
+      count ? t("Found {count} camera(s): choose one in the list, then press Use.", { count }) : t("No camera found. Is the capture card plugged in?"),
+    );
+  } catch (error) {
+    showConnectionResult("error", error.message);
+  } finally {
+    $("#screen-scan").disabled = false;
+  }
+  fillScreenSelect();
+  const select = $("#screen-select");
+  const first = connection.cameras?.find((camera) => !camera.in_use);
+  if (first && !select.value.startsWith("camera ")) {
+    select.value = `camera ${first.index}`; // shows its preview; nothing changes until Use
+    showPreview();
+  }
+}
+
+async function findDevices() {
+  $("#connection-find").disabled = true;
+  showConnectionResult("", t("Searching the network…"));
+  try {
+    const found = await api("/api/connection/discover");
+    const chips = found.map((d) =>
+      el("button", { class: "chip", type: "button", "data-address": d.port === 8060 ? d.host : `${d.host}:${d.port}`, text: d.host }),
+    );
+    if (connection.info.simulator_available) chips.push(el("button", { class: "chip", type: "button", "data-address": "sim", text: t("Simulator") }));
+    $("#connection-found").replaceChildren(...chips);
+    showConnectionResult("", found.length ? "" : t("No Roku answered on this network. Type its address."));
+  } catch (error) {
+    showConnectionResult("error", error.message);
+  } finally {
+    $("#connection-find").disabled = false;
+  }
+}
+
+/** PUT a change, then show the new connection and ``done()``'s message (or the error). */
+async function changeConnection(button, path, body, waiting, done) {
+  button.disabled = true;
+  showConnectionResult("", waiting);
+  try {
+    showConnection(await api(path, { method: "PUT", body: JSON.stringify(body) }));
+    showConnectionResult("ok", done());
+  } catch (error) {
+    showConnectionResult("error", error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function openConnection() {
+  try {
+    showConnection(await api("/api/connection"));
+  } catch (error) {
+    toast(error.message);
+    return;
+  }
+  $("#connection-address").value = connection.info.device;
+  showConnectionResult("", "");
+  fillScreenSelect();
+  $("#connection-dialog").showModal();
+  if (connection.cameras === null) scanCameras();
+}
+
+function setUpConnection() {
+  $("#connection-button").addEventListener("click", openConnection);
+  $("#no-screen-choose").addEventListener("click", openConnection);
+  $("#screen-change").addEventListener("click", openConnection);
+  $("#connection-close").addEventListener("click", () => $("#connection-dialog").close());
+  $("#connection-find").addEventListener("click", findDevices);
+  $("#screen-scan").addEventListener("click", scanCameras);
+  $("#screen-select").addEventListener("change", showPreview);
+  $("#connection-found").addEventListener("click", (event) => {
+    const address = event.target.dataset?.address;
+    if (address) $("#connection-address").value = address;
+  });
+  $("#connection-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const address = $("#connection-address").value.trim();
+    if (!address) return;
+    changeConnection($("#connection-connect"), "/api/connection/device", { address }, t("Connecting to {address}…", { address }), () =>
+      t("Connected to {device}.", { device: connection.info.device }),
+    );
+  });
+  $("#screen-use").addEventListener("click", () => {
+    const value = $("#screen-select").value;
+    const camera = value.match(/^camera (\d+)$/);
+    const body = camera ? { kind: "camera", index: Number(camera[1]) } : { kind: value === SIMULATOR ? "simulator" : "none" };
+    changeConnection($("#screen-use"), "/api/connection/screen", body, t("Opening…"), () =>
+      t("Showing {screen}.", { screen: screenLabel(connection.info.screen) }),
+    );
+  });
+}
+
 // --- start -----------------------------------------------------------------------------------
 
 let selectTab;
@@ -1224,8 +2116,10 @@ function applyLanguage(lang) {
   if (watch.available) {
     renderWatch();
     renderPatterns();
+    renderTriggers();
     renderIssues();
   }
+  if (connection.info) showConnection(connection.info);
   loadSpecList().catch(() => {});
 }
 
@@ -1240,14 +2134,19 @@ async function main() {
   setUpLogs();
   setUpModelSettings();
   setUpIssues();
+  setUpConnection();
+  setUpSavedCommands();
+  setUpSerialPanel();
+  compileHighlights();
+  setUpLogTools();
   try {
     const status = await api("/api/status");
-    $("#device").textContent = status.device;
     state.recording = status.recording;
-    startScreen(status.has_screen);
+    showConnection(await api("/api/connection"));
     await loadSpecList();
     await loadChat();
     await loadLogSessions();
+    await loadSavedCommands();
     await loadModelSettings();
     await loadIssuesTab();
   } catch (error) {

@@ -17,7 +17,9 @@
         </svg>
         <span>TVPilot</span>
       </div>
-      <div class="device" id="device" title="Device"></div>
+      <button id="connection-button" class="btn small connection-button" type="button" aria-haspopup="dialog" title="Connection">
+        <span id="screen-dot" class="dot" aria-hidden="true"></span><span>Connection</span><span id="device" class="device"></span>
+      </button>
       <div class="status">
         <span id="status-pill" class="pill">Connecting…</span>
         <button id="model-button" class="btn small model-button" type="button" aria-haspopup="dialog">
@@ -38,10 +40,14 @@
         >
           <img id="screen" alt="Live picture of the TV screen" />
           <div id="no-screen" class="screen-message" hidden>
-            No screen source. Start <code>tvpilot serve</code> with <code>--screen</code> to
-            see the TV here.
+            <p>No screen source.</p>
+            <button id="no-screen-choose" class="btn" type="button">Choose a capture card</button>
           </div>
           <div id="rec-badge" class="rec-badge" hidden>REC</div>
+        </div>
+        <div class="screen-bar">
+          <span id="screen-source" class="muted"></span>
+          <button id="screen-change" class="btn small" type="button" aria-haspopup="dialog">Change screen…</button>
         </div>
         <p class="hint" id="kbd-hint">
           Click the screen, then use <kbd>←</kbd><kbd>↑</kbd><kbd>→</kbd><kbd>↓</kbd>
@@ -189,8 +195,11 @@
               </select>
 
               <label for="log-port" data-for="serial">Port</label>
-              <input id="log-port" data-for="serial" type="text" list="log-ports" placeholder="/dev/ttyUSB0 or COM3" autocomplete="off" />
-              <datalist id="log-ports"></datalist>
+              <div class="serial-frame" data-for="serial">
+                <select id="log-port"></select>
+                <button id="log-port-scan" class="btn small" type="button">Scan</button>
+                <input id="log-port-other" type="text" aria-label="Serial port" placeholder="/dev/ttyUSB0 or COM3" autocomplete="off" hidden />
+              </div>
               <label for="log-baud" data-for="serial">Baud</label>
               <select id="log-baud" data-for="serial">
                 <option>9600</option>
@@ -201,6 +210,13 @@
                 <option>921600</option>
                 <option>1500000</option>
               </select>
+              <label for="log-bits" data-for="serial">Framing</label>
+              <div class="serial-frame" data-for="serial">
+                <select id="log-bits" aria-label="Data bits"><option>8</option><option>7</option><option>6</option><option>5</option></select>
+                <select id="log-parity" aria-label="Parity"><option value="N">None</option><option value="E">Even</option><option value="O">Odd</option><option value="M">Mark</option><option value="S">Space</option></select>
+                <select id="log-stop" aria-label="Stop bits"><option value="1">1</option><option value="1.5">1.5</option><option value="2">2</option></select>
+                <select id="log-flow" aria-label="Flow control"><option value="none">No flow control</option><option value="rtscts">RTS/CTS</option><option value="xonxoff">XON/XOFF</option><option value="dsrdtr">DSR/DTR</option></select>
+              </div>
 
               <label for="log-host" data-for="telnet ssh">Host</label>
               <input id="log-host" data-for="telnet ssh" type="text" placeholder="192.168.1.20" autocomplete="off" />
@@ -227,16 +243,101 @@
           <div class="log-toolbar">
             <label for="log-filter" class="sr-only">Filter lines</label>
             <input id="log-filter" type="text" placeholder="Filter (text or /regex/)" autocomplete="off" />
+            <span class="log-find">
+              <label for="log-find" class="sr-only">Find</label>
+              <input id="log-find" type="search" placeholder="Find (Enter: next)" autocomplete="off" spellcheck="false" />
+              <span id="log-find-count" class="muted small"></span>
+              <button id="log-find-prev" class="btn small" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">▲</button>
+              <button id="log-find-next" class="btn small" type="button" title="Next match (Enter)" aria-label="Next match">▼</button>
+            </span>
             <label class="inline" title="Show when each line arrived"><input id="log-times" type="checkbox" checked /> Time</label>
+            <button id="log-highlight" class="btn small" type="button" aria-expanded="false" title="Color the lines that contain a word">Highlight…</button>
+            <button id="log-file" class="btn small" type="button" aria-pressed="false" title="Write every line to a file on this computer">Save to file</button>
+            <button id="log-hex" class="btn small" type="button" aria-pressed="false" title="Show the bytes received, in hex">Hex</button>
+            <button id="log-serial" class="btn small" type="button" aria-expanded="false" hidden>Serial…</button>
+            <button id="log-terminal" class="btn small" type="button" aria-pressed="false" title="Send every key to the console, like a terminal">Terminal</button>
+            <label class="inline" title="What Enter sends">Enter
+              <select id="log-newline">
+                <option value="cr">CR</option>
+                <option value="lf">LF</option>
+                <option value="crlf">CR+LF</option>
+              </select>
+            </label>
+            <label class="inline" title="What the Backspace key sends">Backspace
+              <select id="log-backspace">
+                <option value="bs">BS (^H)</option>
+                <option value="del">DEL (^?)</option>
+              </select>
+            </label>
             <button id="log-pause" class="btn small" type="button" aria-pressed="false">Pause</button>
             <button id="log-clear" class="btn small" type="button">Clear</button>
             <a id="log-download" class="btn small" href="#" download>Download</a>
             <button id="log-close" class="btn small danger" type="button">Disconnect</button>
           </div>
+          <div id="highlight-panel" class="highlight-panel" hidden>
+            <ul id="highlight-list" class="highlight-list"></ul>
+            <form id="highlight-form" class="highlight-form">
+              <label for="highlight-text" class="sr-only">Text to highlight</label>
+              <input id="highlight-text" type="text" placeholder="Text or /regex/ to color" autocomplete="off" spellcheck="false" />
+              <label for="highlight-color" class="sr-only">Color</label>
+              <input id="highlight-color" type="color" value="#ffd84d" />
+              <button class="btn small primary" type="submit">Add</button>
+            </form>
+            <p class="muted small">Kept in this browser. Lines that match get the color.</p>
+          </div>
+          <div id="serial-panel" class="serial-panel" hidden>
+            <div class="serial-row">
+              <label class="inline" for="serial-baud">Baud</label>
+              <input id="serial-baud" type="number" min="1" max="12000000" list="serial-bauds" />
+              <datalist id="serial-bauds">
+                <option>9600</option><option>19200</option><option>38400</option><option>57600</option>
+                <option>115200</option><option>230400</option><option>460800</option><option>921600</option>
+                <option>1500000</option><option>3000000</option>
+              </datalist>
+              <select id="serial-bits" aria-label="Data bits"><option>8</option><option>7</option><option>6</option><option>5</option></select>
+                <select id="serial-parity" aria-label="Parity"><option value="N">None</option><option value="E">Even</option><option value="O">Odd</option><option value="M">Mark</option><option value="S">Space</option></select>
+                <select id="serial-stop" aria-label="Stop bits"><option value="1">1</option><option value="1.5">1.5</option><option value="2">2</option></select>
+                <select id="serial-flow" aria-label="Flow control"><option value="none">No flow control</option><option value="rtscts">RTS/CTS</option><option value="xonxoff">XON/XOFF</option><option value="dsrdtr">DSR/DTR</option></select>
+              <button id="serial-apply" class="btn small primary" type="button">Apply</button>
+            </div>
+            <div class="serial-row">
+              <button id="serial-break" class="btn small" type="button" title="Hold the line low for 250 ms; many boards stop or reset on it">Send break</button>
+              <button id="serial-dtr" class="btn small" type="button" aria-pressed="false" title="Data Terminal Ready: often wired to a board's reset">DTR</button>
+              <button id="serial-rts" class="btn small" type="button" aria-pressed="false" title="Request To Send: often wired to a board's boot pin">RTS</button>
+              <span class="serial-lamps" title="Lines the board drives">
+                <span class="lamp" data-line="cts">CTS</span><span class="lamp" data-line="dsr">DSR</span><span class="lamp" data-line="cd">CD</span><span class="lamp" data-line="ri">RI</span>
+              </span>
+            </div>
+          </div>
           <div id="log-status" class="log-status muted"></div>
+          <p id="log-terminal-hint" class="muted small" hidden>
+            Terminal: click the log, then type. Every key goes to the console: Ctrl+C interrupts
+            (or copies, when text is selected), Tab completes, arrows recall history, and
+            Ctrl+V pastes.
+          </p>
           <div id="log-view" class="log-view" role="log" aria-live="off" tabindex="0">
             <div class="log-empty muted">Connect a serial port, Telnet, or SSH console to see its log here.</div>
           </div>
+          <div class="saved-bar">
+            <div id="saved-list" class="saved-list" role="group" aria-label="Saved commands"></div>
+            <button id="saved-add" class="btn small" type="button" title="Save the command line below as a button">+ Save command</button>
+          </div>
+          <form id="saved-form" class="saved-form" hidden>
+            <div class="field-grid">
+              <label for="saved-name">Name</label>
+              <input id="saved-name" type="text" maxlength="40" placeholder="Kernel messages" autocomplete="off" />
+              <label for="saved-text">Command</label>
+              <textarea id="saved-text" class="code" rows="3" spellcheck="false" placeholder="One command per line; the lines are sent in order"></textarea>
+            </div>
+            <p class="muted small">Saved in your user folder (<code id="saved-path"></code>), for every console and for <code>tvpilot logs --run</code>.</p>
+            <div class="actions">
+              <button id="saved-delete" class="btn danger" type="button" hidden>Delete</button>
+              <span class="spacer"></span>
+              <button id="saved-cancel" class="btn" type="button">Cancel</button>
+              <button class="btn primary" type="submit">Save</button>
+            </div>
+          </form>
+          <pre id="hex-view" class="hex-view" hidden></pre>
           <form id="log-send" class="log-send">
             <label for="log-input" class="sr-only">Command</label>
             <input id="log-input" type="text" placeholder="Send a command (↑ for history)" autocomplete="off" spellcheck="false" />
@@ -268,6 +369,21 @@
             </div>
           </form>
           <ul id="pattern-list" class="pattern-list"></ul>
+
+          <h3 class="section-title">Log triggers</h3>
+          <p class="muted small">
+            While watching, a debug log line that matches one of these raises an issue with the
+            screen at that moment, so a crash seen only in the UART log gets its screenshot too.
+            Open the log in the Logs tab first.
+          </p>
+          <form id="trigger-form" class="trigger-form">
+            <label for="trigger-name" class="sr-only">Problem name</label>
+            <input id="trigger-name" type="text" maxlength="80" placeholder="Problem name, e.g. Kernel panic" autocomplete="off" />
+            <label for="trigger-pattern" class="sr-only">Regular expression</label>
+            <input id="trigger-pattern" type="text" maxlength="300" placeholder="Regular expression (any case), e.g. kernel panic|oops" autocomplete="off" spellcheck="false" />
+            <button class="btn primary" type="submit">Add</button>
+          </form>
+          <ul id="trigger-list" class="trigger-list"></ul>
 
           <h3 class="section-title">Issues</h3>
           <ul id="issue-list" class="issue-list"></ul>
@@ -320,6 +436,43 @@
           <button id="model-test" class="btn" type="button">Test</button>
           <button id="model-close" class="btn" type="button">Close</button>
           <button id="model-save" class="btn primary" type="submit">Save</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="connection-dialog" class="dialog" aria-labelledby="connection-title">
+      <form id="connection-form" method="dialog">
+        <h2 id="connection-title">Connection</h2>
+        <h3 class="section-title">TV</h3>
+        <p class="muted small">
+          The Roku's IP address is on the TV under Settings &gt; Network &gt; About. The TV also
+          needs Settings &gt; System &gt; Advanced system settings &gt; Control by mobile apps
+          turned on.
+        </p>
+        <div class="connection-row">
+          <label for="connection-address" class="sr-only">TV address</label>
+          <input id="connection-address" type="text" placeholder="192.168.1.20" autocomplete="off" spellcheck="false" />
+          <button id="connection-find" class="btn" type="button">Find</button>
+          <button id="connection-connect" class="btn primary" type="submit">Connect</button>
+        </div>
+        <div id="connection-found" class="connection-found"></div>
+
+        <h3 class="section-title">Screen</h3>
+        <p class="muted small">
+          The capture card shows the TV here. A laptop's own camera is listed too: the preview
+          tells them apart.
+        </p>
+        <div class="connection-row">
+          <label for="screen-select" class="sr-only">Screen source</label>
+          <select id="screen-select"></select>
+          <button id="screen-scan" class="btn" type="button">Scan</button>
+          <button id="screen-use" class="btn primary" type="button">Use</button>
+        </div>
+        <img id="screen-preview" class="screen-preview" alt="Preview of the chosen camera" hidden />
+        <p id="connection-result" class="model-result" role="status"></p>
+        <div class="actions">
+          <span class="spacer"></span>
+          <button id="connection-close" class="btn" type="button">Close</button>
         </div>
       </form>
     </dialog>

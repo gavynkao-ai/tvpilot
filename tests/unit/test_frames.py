@@ -155,6 +155,25 @@ def test_fast_encoding_uses_opencv_when_loaded(monkeypatch: pytest.MonkeyPatch) 
         assert slow.size == (960, 540)
 
 
+def test_fast_encoding_skips_opencv_while_another_thread_imports_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+    import types  # noqa: PLC0415
+    from importlib.machinery import ModuleSpec  # noqa: PLC0415
+
+    from tvpilot.video.frames import encode_jpeg  # noqa: PLC0415
+
+    half_loaded = types.ModuleType("cv2")  # what a camera scan's import leaves meanwhile
+    half_loaded.__spec__ = ModuleSpec("cv2", None)
+    half_loaded.__spec__._initializing = True  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "cv2", half_loaded)
+    image = Image.new("RGB", (1280, 720), (200, 40, 40))
+    with Image.open(io.BytesIO(encode_jpeg(image, max_width=960, fast=True))) as frame:
+        assert frame.size == (960, 540)  # Pillow, instead of an AttributeError
+
+
 def test_wait_for_stable_waits_for_the_tv_to_react() -> None:
     old, new = solid((0, 0, 0)), solid((200, 0, 0))
     source, clock = ScriptedSource([old, old, old, new, new]), FakeClock()

@@ -156,8 +156,17 @@ def agent_runner(replies: list[object]) -> tuple[Runner, FakeDevice]:
     device = FakeDevice()
     settings = AgentSettings(settle_timeout=0, settle_interval=0, key_delay=0)
     model = ScriptedModel(replies)  # type: ignore[arg-type]
-    agent = VisionAgent(device, StaticScreen(), model, settings=settings, sleep=lambda _: None)
-    return Runner(device, agent=agent, sleep=lambda _: None), device
+    times = iter(range(1000, 2000))
+    agent = VisionAgent(
+        device,
+        StaticScreen(),
+        model,
+        settings=settings,
+        sleep=lambda _: None,
+        wall_clock=lambda: float(next(times)),
+    )
+    runner = Runner(device, agent=agent, sleep=lambda _: None, wall_clock=lambda: 500.0)
+    return runner, device
 
 
 def test_vision_steps_without_agent_fail() -> None:
@@ -183,6 +192,9 @@ def test_goal_step_records_trace_and_usage() -> None:
     assert result.usage.total == 240
     assert step.screenshot is not None
     assert device.calls == ["press Down"]
+    # Wall-clock times, to line the steps and screens up with log lines.
+    assert step.started == 500.0
+    assert [turn.time for turn in step.turns] == [1000.0, 1001.0]
 
 
 def test_failed_goal_keeps_trace() -> None:

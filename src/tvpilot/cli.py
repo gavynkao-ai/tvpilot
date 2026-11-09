@@ -34,15 +34,29 @@ from tvpilot.issues import (
     Issue,
     IssueStore,
     IssueWatcher,
+    LogTriggerStore,
     PatternError,
     PatternStore,
+    TriggerError,
     WatchSettings,
     default_data_dir,
 )
+from tvpilot.issues.triggers import TRIGGERS_FILE
 from tvpilot.llm import LLMError
 from tvpilot.llm.config import SETUP_HINT, load_model
 from tvpilot.llm.openai_compat import OpenAICompatModel
-from tvpilot.logs import LogError, LogSession, Transport, list_serial_ports, parse_source
+from tvpilot.logs import (
+    CommandError,
+    CommandStore,
+    LogError,
+    LogSession,
+    Transport,
+    list_serial_ports,
+    parse_source,
+    send_command,
+)
+from tvpilot.logs.commands import checked
+from tvpilot.logs.terminal import hexdump
 from tvpilot.record import Recorder, Recording, RecordingError, import_video
 from tvpilot.record.interactive import HELP, run_session
 from tvpilot.report import write_report
@@ -57,10 +71,17 @@ from tvpilot.spec import (
 )
 from tvpilot.spec.models import GoalStep
 from tvpilot.spec.runner import SETTLE_QUIET, SIM_SETTLE_QUIET
-from tvpilot.video import FrameError, FrameSource, SimulatorFrameSource, URLFrameSource
-from tvpilot.video.capture import CaptureCardSource
+from tvpilot.video import (
+    FrameError,
+    FrameSource,
+    SimulatorFrameSource,
+    URLFrameSource,
+    is_blank,
+)
+from tvpilot.video.capture import MAX_CAMERAS, CaptureCardSource, list_cameras
 
 SIM = "sim"
+COMMANDS_FILE = "commands.json"  # saved console commands, in the data folder
 SIM_LOAD_TIME = 1.5  # seconds the simulated apps take to load, so pauses look realistic
 EXIT_FAILED = 1
 EXIT_USAGE = 2
@@ -556,6 +577,9 @@ def serve(
     open_browser: Annotated[
         bool, typer.Option("--open/--no-open", help="Open the browser.")
     ] = True,
+    window: Annotated[
+        bool, typer.Option("--window", help="Show the UI in a desktop window, not a browser.")
+    ] = False,
     log: LogOption = None,
     log_dir: Annotated[
         Path | None,
@@ -567,12 +591,56 @@ def serve(
     ] = False,
 ) -> None:
     """Open the web UI: live screen, remote, runs, goals, and recording."""
+    _serve(
+        device=device,
+        screen=screen,
+        model=model,
+        specs=specs,
+        host=host,
+        port=port,
+        open_browser=open_browser,
+        window=window,
+        log=log,
+        log_dir=log_dir,
+        data_dir=data_dir,
+        watch=watch,
+        quiet=False,
+    )
+
+
+def _serve(  # noqa: PLR0912, PLR0915 - one option each, in order
+    *,
+    device: str,
+    screen: str | None,
+    model: str | None,
+    specs: Path,
+    host: str,
+    port: int,
+    open_browser: bool,
+    window: bool,
+    log: Sequence[str] | None,
+    log_dir: Path | None,
+    data_dir: Path | None,
+    watch: bool,
+    quiet: bool,
+) -> None:
+    """Open the web UI: live screen, remote, runs, goals, and recording.
+
+    Also the entry point of the double-clicked executable, which calls it directly without
+    the CLI: click's Windows console handling breaks pywebview's message loop, so the
+    desktop window must not go through Typer.
+    """
     from fastapi import HTTPException  # noqa: PLC0415
 
     from tvpilot.video.shared import LatestFrame  # noqa: PLC0415
     from tvpilot.web import WebState, run_server  # noqa: PLC0415
+    from tvpilot.web.connection import Connection  # noqa: PLC0415
     from tvpilot.web.issues import Issues, start_watching  # noqa: PLC0415
     from tvpilot.web.logs import log_file_for  # noqa: PLC0415
+
+    def say(message: str) -> None:
+        if not quiet:
+            typer.echo(message)
 
     token = None if host in LOOPBACK_HOSTS else secrets.token_urlsafe(16)
     if log is None and device == SIM:
@@ -597,7 +665,14 @@ def serve(
                 log_dir=log_dir.resolve() if log_dir else None,
                 simulator=session.tv,
                 issues=Issues(data_dir or default_data_dir()),
+                commands=CommandStore((data_dir or default_data_dir()) / COMMANDS_FILE),
+                connection=Connection(
+                    simulator=session.tv,
+                    sim_device=session.device if session.tv else None,
+                    screen_label=_screen_label(device, screen),
+                ),
             )
+            stack.callback(state.connection.close)
             stack.callback(state.issues.close)  # type: ignore[union-attr]
             for source in log or ():
                 name = SimulatorConsole.label if source == SIM else source
@@ -606,27 +681,47 @@ def serve(
             url = f"http://{'localhost' if host in LOOPBACK_HOSTS else host}:{port}/"
             if token:
                 url += f"?token={token}"
-                typer.secho(
-                    "Listening beyond localhost: anyone with this URL can control the TV.",
-                    fg=typer.colors.YELLOW,
-                )
-            typer.secho(f"TVPilot is running at {url}  (Ctrl+C to stop)", bold=True)
-            if open_browser:
-                threading.Timer(1.0, webbrowser.open, [url]).start()
+                if not quiet:
+                    typer.secho(
+                        "Listening beyond localhost: anyone with this URL can control the TV.",
+                        fg=typer.colors.YELLOW,
+                    )
+            if window:
+                say(f"The TVPilot window is opening (also at {url}).")
+            else:
+                if not quiet:
+                    typer.secho(f"TVPilot is running at {url}  (Ctrl+C to stop)", bold=True)
+                if open_browser:
+                    threading.Timer(1.0, webbrowser.open, [url]).start()
             stack.callback(state.logs.close_all)
             if watch:
                 try:
                     start_watching(state)
-                    typer.echo("Watching the screen for issues.")
+                    say("Watching the screen for issues.")
                 except HTTPException as e:
-                    typer.secho(f"Not watching: {e.detail}", fg=typer.colors.YELLOW)
-            run_server(state, host=host, port=port)
+                    if not quiet:
+                        typer.secho(f"Not watching: {e.detail}", fg=typer.colors.YELLOW)
+            if window:
+                from tvpilot.web.window import serve_in_window  # noqa: PLC0415
+
+                serve_in_window(state, host=host, port=port)
+            else:
+                run_server(state, host=host, port=port)
     except FrameError as e:
+        if quiet:
+            raise  # the launcher reports it (a windowed program has no console for typer.Exit)
         raise _fail(str(e)) from e
 
 
+def _screen_label(device: str, screen: str | None) -> str:
+    """How the web UI names the screen source chosen on the command line."""
+    if screen:
+        return f"camera {screen}" if screen.isdigit() else screen
+    return "simulator" if device == SIM else "none"
+
+
 @app.command()
-def logs(
+def logs(  # noqa: PLR0912, PLR0915 - one option each, in order
     sources: Annotated[
         list[str] | None,
         typer.Argument(
@@ -652,6 +747,17 @@ def logs(
     ports: Annotated[
         bool, typer.Option("--ports", help="List the serial ports on this computer and exit.")
     ] = False,
+    hex_view: Annotated[
+        bool, typer.Option("--hex", help="Show the bytes received in hex, as they came.")
+    ] = False,
+    run_commands: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--run",
+            help="A saved command (see tvpilot commands) to send once connected. Repeatable.",
+        ),
+    ] = None,
+    data_dir: DataDirOption = None,
 ) -> None:
     """Follow debug logs from UART, Telnet, or SSH consoles until Ctrl+C."""
     if ports:
@@ -667,17 +773,41 @@ def logs(
         pattern = re.compile(grep) if grep else None
     except re.error as e:
         raise _fail(f"invalid --grep pattern: {e}", EXIT_USAGE) from e
+    store = _command_store(data_dir)
+    try:
+        commands = [store.get(name) for name in run_commands or ()]
+    except CommandError as e:
+        raise _fail(str(e), EXIT_USAGE) from e
     password = typer.prompt("SSH password", hide_input=True) if ask_password else None
     deadline = None if duration is None else time.monotonic() + duration
     several = len(sources) > 1
     with ExitStack() as stack:
         sessions = [_open_log(source, stack, None, password=password) for source in sources]
         file = stack.enter_context(output.open("a", encoding="utf-8")) if output else None
+        if commands:
+            _wait_for_logs(sessions)
+            for session in sessions:
+                for command in commands:
+                    try:
+                        send_command(session, command)
+                    except LogError as e:
+                        typer.secho(f"Not sent: {e}", fg=typer.colors.YELLOW, err=True)
+                        break
         cursors = [0] * len(sessions)
+        offsets = [0] * len(sessions)  # with --hex: the next byte to show
         try:
             while deadline is None or time.monotonic() < deadline:
                 for n, session in enumerate(sessions):
                     timeout = 0.2 / len(sessions)
+                    if hex_view:
+                        time.sleep(timeout)
+                        data, start = session.raw()
+                        fresh = data[max(0, offsets[n] - start) :]
+                        offsets[n] = start + len(data)
+                        prefix = f"[{session.name}] " if several else ""
+                        for row in hexdump(fresh, offsets[n] - len(fresh)):
+                            typer.echo(prefix + row)
+                        continue
                     for line in session.lines_since(cursors[n], timeout=timeout):
                         cursors[n] = line.id + 1
                         if pattern and not pattern.search(line.text):
@@ -692,9 +822,9 @@ def logs(
 
 
 def _print_issue(issue: Issue) -> None:
+    found = f"log: {issue.trigger}" if issue.kind == "log" else f"score {issue.score:.2f}"
     typer.secho(
-        f"ISSUE #{issue.number}: {issue.pattern_name} (score {issue.score:.2f}, "
-        f"{issue.log_lines} log lines)",
+        f"ISSUE #{issue.number}: {issue.pattern_name} ({found}, {issue.log_lines} log lines)",
         fg=typer.colors.RED,
         bold=True,
     )
@@ -714,14 +844,27 @@ def watch(
         float | None, typer.Option(min=0, help="Stop after this many seconds.")
     ] = None,
 ) -> None:
-    """Watch the screen for known-bad screens and save each sighting as an issue."""
+    """Watch the screen for known-bad screens, and the logs for trigger lines; save each
+    sighting as an issue."""
     root = data_dir or default_data_dir()
+    triggers = _trigger_store(data_dir)
     try:
         patterns = PatternStore(root / "patterns")
+        active = triggers.enabled()
     except FeatureError as e:
         raise _fail(str(e), EXIT_USAGE) from e
-    if not patterns.all():
-        raise _fail("no patterns yet: add one with tvpilot patterns add VIDEO", EXIT_USAGE)
+    except TriggerError as e:
+        raise _fail(str(e)) from e
+    if not patterns.all() and not active:
+        raise _fail(
+            "nothing to watch for: add a pattern (tvpilot patterns add VIDEO) "
+            "or a log trigger (tvpilot triggers add NAME REGEX)",
+            EXIT_USAGE,
+        )
+    if active and not log:
+        typer.secho(
+            "Log triggers need a log: add --log to check them.", fg=typer.colors.YELLOW, err=True
+        )
     issues = IssueStore(root / "issues")
     try:
         with _open_session(device, screen, log or ()) as session:
@@ -735,8 +878,12 @@ def watch(
                 device=device,
                 on_issue=_print_issue,
                 settings=WatchSettings(interval=interval, cooldown=cooldown),
+                triggers=triggers,
             )
-            names = ", ".join(pattern.name for pattern in patterns.all())
+            names = ", ".join(
+                [pattern.name for pattern in patterns.all()]
+                + [f"log /{trigger.pattern}/" for trigger in active]
+            )
             typer.echo(f"Watching for: {names}  (Ctrl+C to stop)")
             typer.echo(f"Issues are saved in {issues.root}")
             deadline = None if duration is None else time.monotonic() + duration
@@ -814,6 +961,111 @@ def patterns_remove(
     typer.echo(f"Removed {pattern_id}")
 
 
+triggers_app = typer.Typer(
+    help="Log triggers: log lines (regular expressions) that raise an issue while watching.",
+    no_args_is_help=True,
+)
+app.add_typer(triggers_app, name="triggers")
+
+
+def _trigger_store(data_dir: Path | None) -> LogTriggerStore:
+    return LogTriggerStore((data_dir or default_data_dir()) / TRIGGERS_FILE)
+
+
+@triggers_app.command("list")
+def triggers_list(data_dir: DataDirOption = None) -> None:
+    """List the log triggers."""
+    try:
+        found = _trigger_store(data_dir).all()
+    except TriggerError as e:
+        raise _fail(str(e)) from e
+    if not found:
+        typer.echo('No log triggers yet: add one with tvpilot triggers add NAME "REGEX"')
+    for trigger in found:
+        state = "" if trigger.enabled else "  (off)"
+        typer.echo(f"{trigger.id}  {trigger.name}  /{trigger.pattern}/{state}")
+
+
+@triggers_app.command("add")
+def triggers_add(
+    name: Annotated[str, typer.Argument(help="What the problem is called.")],
+    pattern: Annotated[
+        str, typer.Argument(help="A regular expression, matched case-insensitively.")
+    ],
+    data_dir: DataDirOption = None,
+) -> None:
+    """Add a log trigger."""
+    try:
+        trigger = _trigger_store(data_dir).add(name, pattern)
+    except TriggerError as e:
+        raise _fail(str(e), EXIT_USAGE) from e
+    typer.echo(f"Added {trigger.id}  {trigger.name}")
+
+
+@triggers_app.command("remove")
+def triggers_remove(
+    trigger_id: Annotated[str, typer.Argument(help="The id shown by tvpilot triggers list.")],
+    data_dir: DataDirOption = None,
+) -> None:
+    """Delete a log trigger."""
+    try:
+        _trigger_store(data_dir).delete(trigger_id)
+    except TriggerError as e:
+        raise _fail(str(e)) from e
+    typer.echo(f"Removed {trigger_id}")
+
+
+commands_app = typer.Typer(
+    help="Saved console commands, for tvpilot logs --run and the web UI's Logs tab.",
+    no_args_is_help=True,
+)
+app.add_typer(commands_app, name="commands")
+
+
+def _command_store(data_dir: Path | None) -> CommandStore:
+    return CommandStore((data_dir or default_data_dir()) / COMMANDS_FILE)
+
+
+@commands_app.command("list")
+def commands_list(data_dir: DataDirOption = None) -> None:
+    """List the saved commands."""
+    try:
+        found = _command_store(data_dir).all()
+    except CommandError as e:
+        raise _fail(str(e)) from e
+    if not found:
+        typer.echo('No saved commands yet: add one with tvpilot commands add NAME "TEXT"')
+    for command in found:
+        typer.echo(f"{command.name}:  " + " ⏎ ".join(command.lines))
+
+
+@commands_app.command("add")
+def commands_add(
+    name: Annotated[str, typer.Argument(help="What to call it.")],
+    text: Annotated[str, typer.Argument(help="The line to send; several lines are sent in order.")],
+    data_dir: DataDirOption = None,
+) -> None:
+    """Save a command (or change the one with that name)."""
+    try:
+        _command_store(data_dir).save(checked(name, text))
+    except CommandError as e:
+        raise _fail(str(e), EXIT_USAGE) from e
+    typer.echo(f"Saved {name.strip()}")
+
+
+@commands_app.command("remove")
+def commands_remove(
+    name: Annotated[str, typer.Argument(help="The name shown by tvpilot commands list.")],
+    data_dir: DataDirOption = None,
+) -> None:
+    """Delete a saved command."""
+    try:
+        _command_store(data_dir).delete(name)
+    except CommandError as e:
+        raise _fail(str(e)) from e
+    typer.echo(f"Removed {name}")
+
+
 @app.command()
 def screenshot(
     device: DeviceOption,
@@ -831,6 +1083,33 @@ def screenshot(
     except (FrameError, OSError, ValueError) as e:
         raise _fail(str(e)) from e
     typer.echo(f"Saved {output}")
+
+
+@app.command()
+def cameras(
+    save: Annotated[
+        Path | None,
+        typer.Option(help="Also save a picture from each camera into this directory."),
+    ] = None,
+) -> None:
+    """List the capture cards (and other cameras) on this computer, for --screen."""
+    try:
+        found = list_cameras()
+    except FrameError as e:
+        raise _fail(str(e)) from e
+    if not found:
+        raise _fail(f"no camera opens (tried indexes 0-{MAX_CAMERAS - 1})")
+    if save:
+        save.mkdir(parents=True, exist_ok=True)
+    for camera in found:
+        line = f"{camera.index}  {camera.backend:<7} {camera.preview.width}x{camera.preview.height}"
+        if is_blank(camera.preview):
+            line += "  (black: no signal?)"
+        if save:
+            path = save / f"camera-{camera.index}.jpg"
+            camera.preview.convert("RGB").save(path)
+            line += f"  {path}"
+        typer.echo(line)
 
 
 @app.command()

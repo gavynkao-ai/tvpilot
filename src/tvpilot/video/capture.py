@@ -10,7 +10,8 @@ first that delivered frames is kept, since the screen may really be black.
 
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Self
 
@@ -21,6 +22,16 @@ from tvpilot.video.opencv import import_cv2
 
 PROBE_SECONDS = 3.0  # how long a backend may take to deliver a picture, after opening
 FRESH_SECONDS = 0.25  # reads closer together than this need no buffered frame dropped
+MAX_CAMERAS = 8  # indexes tried when listing cameras; computers rarely have more
+
+
+@dataclass(frozen=True)
+class Camera:
+    """A capture device that opens, with the picture it showed (black without an HDMI signal)."""
+
+    index: int
+    backend: str
+    preview: Image.Image
 
 
 def backends(cv2: Any) -> list[tuple[str, int]]:
@@ -101,6 +112,34 @@ class CaptureCardSource:
         tb: TracebackType | None,
     ) -> None:
         self.close()
+
+
+def list_cameras(
+    count: int = MAX_CAMERAS,
+    *,
+    skip: Collection[int] = (),
+    open_source: Callable[[int], CaptureCardSource] = CaptureCardSource,
+) -> list[Camera]:
+    """The capture devices among the first ``count`` indexes that open, each with a frame.
+
+    OpenCV cannot tell what a device is called, so the frame is how a person tells a capture
+    card from a laptop's camera. ``skip`` leaves out indexes already in use: opening a device
+    twice fails, or takes it away from its reader.
+    """
+    try:
+        import_cv2("capture cards")
+    except ImportError as e:
+        raise FrameError(str(e)) from e
+    found = []
+    for index in range(count):
+        if index in skip:
+            continue
+        try:
+            with open_source(index) as source:
+                found.append(Camera(index, source.backend, source.capture()))
+        except FrameError:
+            continue
+    return found
 
 
 def _probe(capture: Any, seconds: float, clock: Callable[[], float]) -> bool | None:

@@ -42,6 +42,7 @@ from tvpilot.llm.config import (
     fetch_models,
     resolve_settings,
 )
+from tvpilot.logs import CommandStore
 from tvpilot.record import Recorder
 from tvpilot.report import render_report
 from tvpilot.spec import (
@@ -58,6 +59,7 @@ from tvpilot.spec.models import GoalStep
 from tvpilot.spec.runner import SETTLE_QUIET, SIM_SETTLE_QUIET
 from tvpilot.video.frames import FrameError, FrameSource, encode_jpeg
 from tvpilot.video.shared import LatestFrame
+from tvpilot.web.connection import Connection, add_connection_routes
 from tvpilot.web.issues import Issues, add_issue_routes
 from tvpilot.web.jobs import Event, Job, JobBody, JobBusyError, JobManager
 from tvpilot.web.logs import LogRegistry, add_log_routes
@@ -106,6 +108,8 @@ class WebState:
     issues: Issues | None = None  # patterns, issues, and the watcher (``--data-dir``)
     watch_settings: WatchSettings | None = None
     closing: threading.Event = field(default_factory=threading.Event)  # the server is stopping
+    connection: Connection = field(default_factory=Connection)  # switching the TV and screen
+    commands: CommandStore | None = None  # saved console commands for the Logs tab
 
     def make_model(self) -> ManagedModel | None:
         """A new model from the web UI's settings, else from ``model_factory``."""
@@ -210,6 +214,7 @@ def create_app(state: WebState) -> FastAPI:
     _add_chat_routes(app, state)
     add_log_routes(app, state)
     add_settings_routes(app, state)
+    add_connection_routes(app, state)
     add_issue_routes(app, state)
     return app
 
@@ -505,7 +510,7 @@ def _frame_jpeg(state: WebState, *, live: bool = False) -> bytes:
     """The screen as JPEG. ``live`` frames may be a few ms old (for the preview stream)."""
     screen = state.screen
     if screen is None:
-        raise HTTPException(404, "no screen source: start tvpilot serve with --screen")
+        raise HTTPException(404, "no screen source: choose one under Connection")
     try:
         frame = screen.latest() if live and isinstance(screen, LatestFrame) else screen.capture()
     except FrameError as e:

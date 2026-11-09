@@ -5,8 +5,37 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- A stand-alone executable (`packaging/build.py`, PyInstaller): double-click `tvpilot.exe` to
+  open the UI in its own desktop window (pywebview: WebView2 on Windows) without installing
+  Python or opening a browser. It keeps specs in `specs/` next to itself (seeded with the
+  examples), reads `.env` there, and uses `TVPILOT_DEVICE` (default: the simulator); closing
+  the window exits. With arguments it is the full `tvpilot` CLI. On Windows,
+  `packaging\build.bat` builds it in one double-click; the *Executable* workflow builds it on
+  GitHub. The new `gui` extra (`tvpilot[gui]`) installs pywebview, and `tvpilot serve --window`
+  shows the same window when running from source. Everything (API key, model, TV) is set up in
+  the window itself — Model settings and Connection — so a QA engineer needs no `.env` or
+  environment variables; those stay optional for unattended multi-machine deployments.
+
 ### Fixed
 
+- Web UI: scanning for cameras says how many it found and selects the first one, so its
+  preview shows (they were only added to the closed list). The live view no longer fails, and
+  may no longer crash the server, when a camera scan is loading OpenCV at the same moment.
+
+- Terminal mode answers at once: typed characters show immediately (dimmed until the console's
+  echo replaces them; not after a password prompt), and keys go over one WebSocket instead of
+  a request each (requests remain the fallback). New dependency: `websockets`.
+- Terminal mode keeps up with typing: the Logs tab draws the console's output once per frame
+  and redraws its toolbar only when the connection's status changes (it did on every echoed
+  key), and keys typed while one is being sent go out together in the next request.
+- Finding Rokus on the network (`tvpilot discover`, the web UI's *Find*) searches on every
+  network interface: on a computer that is also on a VPN, the search went out only through the
+  VPN and found nothing.
+- Logs tab: after a reload it shows the newest log session (such as a UART connected by hand)
+  instead of the simulator's console, and a connected console that has sent nothing yet says
+  so, instead of looking broken.
 - Capture cards on Windows: the `capture` extra installs the full `opencv-python` there (the
   headless build's Media Foundation backend cannot open cameras), Media Foundation's slow
   hardware transforms are turned off (opening went from ~27 s to ~1 s), and TVPilot tries Media
@@ -43,6 +72,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Logs tab: the serial *Port* is a list of the ports found on this computer (*Scan* looks
+  again); *Other* still lets you type a port that is not listed.
 - Steps that send keys (`press`, `launch`, `type`) end once the screen has reacted and settled
   (at most 4 s), when a screen is available. The next step no longer sends keys while a page
   is still loading, and report screenshots show the result instead of the screen before it.
@@ -55,6 +86,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The Logs tab works like a terminal (Tera Term style), in terminal mode by default:
+  - **Terminal mode**: every key goes to the console as typed (Ctrl+C, Tab completion, arrow
+    keys for the console's history, Home/End/Delete, F1-F4, Alt+key, paste). The line the
+    console has not ended yet (a prompt, the echo of what you type) shows as it changes, and
+    Enter sends CR, LF, or CR+LF (per session).
+  - Lines are drawn the way a terminal draws them: colors (16, 256, and true color SGR),
+    carriage returns that overwrite, backspaces, tabs, and erase/cursor sequences.
+  - **Serial ports**: data bits, parity, stop bits, and flow control (also in source strings:
+    `serial:COM7?baud=115200&bits=8&parity=N&stop=1&flow=rtscts`), changed while connected;
+    send a break; set DTR and RTS; see CTS, DSR, CD, and RI.
+  - **Find** with next/previous and a match count, **highlight** rules (text or `/regex/`, a
+    color each, kept in the browser), **save to file** at any time (a new file every 100 MB,
+    into the data folder's `logs/` or `--log-dir`), and a **hex view** of the bytes received.
+    CLI: `tvpilot logs --hex`.
+- Log triggers: while watching, a debug log line matching a trigger (a regular expression, any
+  case) raises an issue at once with the screen at that moment and the log around it, so a
+  crash seen only in the UART log gets its screenshot. Watching works with triggers alone. Web:
+  the Issues tab's *Log triggers*; CLI: `tvpilot triggers list|add|remove`, used by
+  `tvpilot watch --log ...`.
+- Reports line the log up with the screen: steps and agent turns carry wall-clock times, the
+  log lines that arrived before each of the agent's screenshots appear just above it, and every
+  line and screen shows its time since the step began (`+1.25s`).
+- Saved console commands: buttons above the Logs tab's command line send a saved command (one
+  or more lines, sent in order) to the console shown; "+ Save command" keeps what you typed.
+  They live in `commands.json` in the user data folder. CLI: `tvpilot commands list|add|remove`
+  and `tvpilot logs --run NAME`.
+- Web UI: a **Connection** dialog (the device name in the top bar) to connect to a Roku by IP
+  address, or find one on the network, and to pick the screen from the cameras on this computer,
+  each shown with a preview so a capture card is easy to tell from a laptop's camera. TV and
+  screen can be switched while the server runs (not during a run, a recording, or watching).
+- `tvpilot cameras` lists the capture devices for `--screen`; `--save DIR` keeps a picture
+  from each.
 - `assert_playing: true|false` checks whether video is playing, paused, or frozen by watching
   the screen for motion for `seconds` (default 3). It needs a screen but no model, so it costs
   no tokens, and it catches what one screenshot cannot (a paused player looks like a playing

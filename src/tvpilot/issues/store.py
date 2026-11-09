@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 Status = Literal["open", "closed"]
+Kind = Literal["screen", "log"]  # raised by a known-bad screen, or by a log trigger
 FILES = ("screen.jpg", "sample.jpg", "log.txt")
 
 
@@ -48,6 +49,8 @@ class Issue:
     status: Status = "open"
     note: str = ""
     log_lines: int = 0
+    kind: Kind = "screen"
+    trigger: str = ""  # with kind "log": the log line that raised it
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -88,9 +91,11 @@ class IssueStore:
         score: float,
         device: str,
         screen: bytes,
-        sample: bytes,
+        sample: bytes | None,  # the pattern's frame it matched; None for log triggers
         log: str,
         log_lines: int,
+        kind: Kind = "screen",
+        trigger: str = "",
     ) -> Issue:
         with self._lock:
             numbers = [int(folder.name) for folder in self._folders() if folder.name.isdigit()]
@@ -103,11 +108,14 @@ class IssueStore:
                 round(score, 3),
                 device,
                 log_lines=log_lines,
+                kind=kind,
+                trigger=trigger,
             )
             folder = self._folder(issue.id)
             folder.mkdir(parents=True)
             (folder / "screen.jpg").write_bytes(screen)
-            (folder / "sample.jpg").write_bytes(sample)
+            if sample is not None:
+                (folder / "sample.jpg").write_bytes(sample)
             (folder / "log.txt").write_text(log, encoding="utf-8")
             self._write(issue)
         return issue

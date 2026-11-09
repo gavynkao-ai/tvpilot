@@ -96,8 +96,8 @@ def encode_jpeg(
     when a capture card has already loaded it: about three times faster than Pillow, and it
     lets the capture thread run meanwhile.
     """
-    if fast and "cv2" in sys.modules and image.mode == "RGB":
-        return _encode_with_opencv(image, max_width, quality)
+    if fast and image.mode == "RGB" and (cv2 := _loaded_cv2()) is not None:
+        return _encode_with_opencv(cv2, image, max_width, quality)
     if image.width > max_width:
         height = round(image.height * max_width / image.width)
         resample = Image.Resampling.BILINEAR if fast else Image.Resampling.LANCZOS
@@ -107,10 +107,21 @@ def encode_jpeg(
     return buffer.getvalue()
 
 
-def _encode_with_opencv(image: Image.Image, max_width: int, quality: int) -> bytes:
+def _loaded_cv2() -> Any:
+    """OpenCV if it is fully loaded, else None.
+
+    Another thread (a camera scan) may be importing it right now: the module is then already in
+    ``sys.modules`` but has none of its functions yet.
+    """
+    module = sys.modules.get("cv2")
+    if module is None or getattr(getattr(module, "__spec__", None), "_initializing", False):
+        return None
+    return module
+
+
+def _encode_with_opencv(cv2: Any, image: Image.Image, max_width: int, quality: int) -> bytes:
     import numpy as np  # noqa: PLC0415 - comes with OpenCV
 
-    cv2: Any = sys.modules["cv2"]
     frame = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
     if image.width > max_width:
         height = round(image.height * max_width / image.width)

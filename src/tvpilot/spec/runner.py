@@ -65,6 +65,7 @@ class StepResult:
     turns: tuple[AgentTurn, ...] = ()  # vision agent trace, for goal / assert_screen steps
     usage: Usage = Usage()
     logs: tuple[LogLine, ...] = ()  # debug log lines received while the step ran
+    started: float = 0.0  # when the step began, in seconds since the epoch (like log lines)
 
 
 @dataclass
@@ -113,6 +114,7 @@ class Runner:
         logs: Sequence[LogSession] = (),
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,  # stamps steps, to line them up with logs
         on_step: Callable[[StepResult], None] | None = None,
         should_stop: Callable[[], bool] = lambda: False,
         settle_timeout: float = SETTLE_TIMEOUT,
@@ -125,6 +127,7 @@ class Runner:
         self.logs = tuple(logs)
         self._sleep = sleep
         self._clock = clock
+        self._wall_clock = wall_clock
         self._on_step = on_step
         self.settle_timeout = settle_timeout
         self.settle_quiet = settle_quiet
@@ -152,6 +155,7 @@ class Runner:
                 )
                 continue
             start = self._clock()
+            started_at = self._wall_clock()
             cursors = [session.next_id for session in self.logs]
             agent: AgentResult | None = None
             frame: Image.Image | None = None
@@ -186,6 +190,7 @@ class Runner:
                     turns=tuple(agent.turns) if agent else (),
                     usage=agent.usage if agent else Usage(),
                     logs=logs,
+                    started=started_at,
                 ),
             )
         return result

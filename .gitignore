@@ -15,6 +15,9 @@ htmlcov/
 
 # Secrets and local config
 .env
+*.pem
+*.b64
+*.cer
 
 # Runtime output
 recordings/
@@ -34,3 +37,7 @@ PLAN.md
 CLAUDE.md
 CLAUDE.local.md
 .claude/
+buildwheels/
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/

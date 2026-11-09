@@ -1,10 +1,13 @@
-"""Watch the screen for known-bad screens and turn each sighting into an issue.
+"""Watch the screen for known-bad screens, and the logs for trigger lines; raise issues.
 
 A pattern must match ``min_hits`` checks in a row (so one odd frame is not an issue). A bad
 screen that stays up is one issue, however long it stays; the pattern can raise again only after
 the screen has stopped matching and ``cooldown`` seconds have passed (so a flickering glitch is
 not an issue per flicker). The issue keeps the screen, the matched sample, and the debug log
 lines from ``log_before`` seconds before to ``log_after`` seconds after.
+
+Each check also reads the log lines that arrived since the last one: a line matching a log
+trigger raises an issue with the screen at that moment (see :mod:`tvpilot.issues.triggers`).
 """
 
 import threading
@@ -17,7 +20,8 @@ from PIL import Image
 from tvpilot.issues.features import FeatureError, signature
 from tvpilot.issues.patterns import Match, PatternStore
 from tvpilot.issues.store import Issue, IssueStore
-from tvpilot.logs.session import LogLine, LogSession
+from tvpilot.issues.triggers import LogTrigger, LogTriggerStore, TriggerError
+from tvpilot.logs.session import LineKind, LogLine, LogSession
 from tvpilot.video.frames import FrameError, FrameSource, encode_jpeg
 from tvpilot.video.shared import LatestFrame
 
@@ -51,9 +55,11 @@ class IssueWatcher:
         on_error: Callable[[str], None] | None = None,
         settings: WatchSettings | None = None,
         clock: Callable[[], float] = time.time,
+        triggers: LogTriggerStore | None = None,
     ) -> None:
         self.screen = screen
         self.patterns = patterns
+        self.triggers = triggers
         self.issues = issues
         self.logs = logs
         self.device = device
@@ -64,6 +70,7 @@ class IssueWatcher:
         self._hits: dict[str, int] = {}
         self._last_issue: dict[str, float] = {}
         self._showing: set[str] = set()  # patterns whose issue is still on screen
+        self._cursors: dict[LogSession, int] = {}  # the next log line to check, per session
         self.scores: dict[str, float] = {}  # the latest score of each pattern, for display
         self.error = ""
         self._stop = threading.Event()
@@ -88,10 +95,11 @@ class IssueWatcher:
             self._thread = None
 
     def check(self, image: Image.Image) -> list[Issue]:
-        """Compare one screen with every pattern; return the issues it raised."""
+        """Compare one screen with every pattern, and the new log lines with every trigger;
+        return the issues raised."""
         now = self._clock()
-        raised = []
-        matches = self.patterns.best_matches(signature(image))
+        raised = self._check_logs(image, now)
+        matches = self.patterns.best_matches(signature(image)) if self.patterns.all() else []
         with self._lock:
             self.scores = {match.pattern.id: round(match.score, 3) for match in matches}
         for match in matches:
@@ -112,6 +120,51 @@ class IssueWatcher:
                 raised.append(self._raise(match, image, now))
         return raised
 
+    def _check_logs(self, image: Image.Image, now: float) -> list[Issue]:
+        """Raise an issue for each trigger that one of the new log lines matches."""
+        sessions = list(self.logs())
+        new: list[LogLine] = []
+        for session in sessions:
+            cursor = self._cursors.get(session, session.next_id)  # a new session: from now on
+            lines = session.lines_since(cursor)
+            self._cursors[session] = lines[-1].id + 1 if lines else cursor
+            new.extend(line for line in lines if line.kind is LineKind.RX)
+        self._cursors = {s: c for s, c in self._cursors.items() if s in sessions}
+        if not new or self.triggers is None:
+            return []
+        try:
+            triggers = [(trigger, trigger.regex()) for trigger in self.triggers.enabled()]
+        except TriggerError as e:
+            self.error = str(e)
+            return []
+        raised = []
+        for line in sorted(new, key=lambda line: line.time):
+            for trigger, regex in triggers:
+                key = f"log:{trigger.id}"
+                resting = now - self._last_issue.get(key, -float("inf")) < self.settings.cooldown
+                if not resting and regex.search(line.text):
+                    self._last_issue[key] = now
+                    raised.append(self._raise_log(trigger, line, image, now))
+        return raised
+
+    def _raise_log(
+        self, trigger: LogTrigger, line: LogLine, image: Image.Image, now: float
+    ) -> Issue:
+        lines = self._log_lines(now - self.settings.log_before, now)
+        issue = self.issues.create(
+            pattern_id=f"log:{trigger.id}",
+            pattern_name=trigger.name,
+            score=1.0,
+            device=self.device,
+            screen=encode_jpeg(image, max_width=SCREEN_WIDTH, quality=85),
+            sample=None,
+            log=_format(lines),
+            log_lines=len(lines),
+            kind="log",
+            trigger=line.text,
+        )
+        return self._announce(issue, now)
+
     def _raise(self, match: Match, image: Image.Image, now: float) -> Issue:
         lines = self._log_lines(now - self.settings.log_before, now)
         sample = self.patterns.frame_path(match.pattern.id, match.frame).read_bytes()
@@ -125,6 +178,10 @@ class IssueWatcher:
             log=_format(lines),
             log_lines=len(lines),
         )
+        return self._announce(issue, now)
+
+    def _announce(self, issue: Issue, now: float) -> Issue:
+        """Collect the log that follows, and tell whoever listens."""
         if self.settings.log_after > 0 and self.logs():
             timer = threading.Timer(self.settings.log_after, self._finish_log, [issue, now])
             timer.daemon = True

@@ -1,6 +1,12 @@
-"""Single-file HTML report of a run, including every agent turn with its screenshot."""
+"""Single-file HTML report of a run, including every agent turn with its screenshot.
+
+Log lines, agent turns, and steps carry wall-clock times, so each step lays them out on one
+timeline: the log lines that arrived before a screenshot appear just above it, and every line
+and screen shows how long after the step's start it came (``+1.25s``).
+"""
 
 import base64
+from collections.abc import Sequence
 from datetime import datetime
 from html import escape
 from pathlib import Path
@@ -50,6 +56,9 @@ pre.log { margin: 8px 0 0; padding: 10px; max-height: 360px; overflow: auto;
   background: var(--code); border-radius: 6px; font-size: 12px; line-height: 1.45;
   white-space: pre-wrap; overflow-wrap: anywhere; }
 pre.log .tx { color: var(--pass); } pre.log .info { color: var(--muted); }
+pre.log .at { color: var(--muted); }
+.trace pre.log { margin: 10px 0 0; max-height: 220px; }
+.when { color: var(--muted); font-size: 13px; margin: 4px 0 0; }
 @media (max-width: 640px) { .turn { grid-template-columns: 1fr; } }
 """
 
@@ -62,10 +71,17 @@ def _img(jpeg: bytes, alt: str, css_class: str = "") -> str:
     return f'<img{cls} loading="lazy" alt="{escape(alt)}" src="data:image/jpeg;base64,{data}">'
 
 
-def _turn(turn: AgentTurn) -> str:
+def _offset(at: float, started: float) -> str:
+    """``+1.25s``: how long after the step's start; empty without both times."""
+    return f"+{max(0.0, at - started):.2f}s" if at and started else ""
+
+
+def _turn(turn: AgentTurn, started: float = 0.0) -> str:
+    offset = _offset(turn.time, started)
+    when = f" · screen at {offset}" if offset else ""
     parts = [
         f'<div class="turn">{_img(turn.screenshot, f"Turn {turn.index} screenshot")}<div>',
-        f'<p><span class="k">Turn {turn.index}</span></p>',
+        f'<p><span class="k">Turn {turn.index}{when}</span></p>',
         f'<p><span class="k">Saw:</span> {escape(turn.observation)}</p>',
     ]
     if turn.reasoning:
@@ -77,19 +93,43 @@ def _turn(turn: AgentTurn) -> str:
     return "".join(parts)
 
 
-def _log(lines: tuple[LogLine, ...], failed: bool) -> str:
-    several = len({line.source for line in lines}) > 1
+def _lines(count: int) -> str:
+    return f"{count} line{'s' if count != 1 else ''}"
+
+
+def _log_rows(lines: Sequence[LogLine], started: float, several: bool) -> str:
     rows = []
     for line in lines:
         text = escape(line.format(source=several))
         if line.kind is not LineKind.RX:
             text = f'<span class="{line.kind}">{text}</span>'
-        rows.append(text)
-    count = f"{len(lines)} line{'s' if len(lines) != 1 else ''}"
+        offset = _offset(line.time, started)
+        rows.append(f'<span class="at">{offset:>8}</span> {text}' if offset else text)
+    return f'<pre class="log">{chr(10).join(rows)}</pre>'
+
+
+def _log(lines: tuple[LogLine, ...], failed: bool, started: float = 0.0) -> str:
+    several = len({line.source for line in lines}) > 1
     return (
-        f"<details{' open' if failed else ''}><summary>Log: {count}</summary>"
-        f'<pre class="log">{chr(10).join(rows)}</pre></details>'
+        f"<details{' open' if failed else ''}><summary>Log: {_lines(len(lines))}</summary>"
+        f"{_log_rows(lines, started, several)}</details>"
     )
+
+
+def _timeline(step: StepResult) -> str:
+    """The agent's turns with the log lines that arrived before each screenshot above it."""
+    several = len({line.source for line in step.logs}) > 1
+    pending = sorted(step.logs, key=lambda line: line.time)
+    parts = []
+    for turn in step.turns:
+        before = [line for line in pending if line.time < turn.time]
+        pending = pending[len(before) :]
+        if before:
+            parts.append(_log_rows(before, step.started, several))
+        parts.append(_turn(turn, step.started))
+    if pending:
+        parts.append(_log_rows(pending, step.started, several))
+    return "".join(parts)
 
 
 def _step(step: StepResult) -> str:
@@ -104,19 +144,24 @@ def _step(step: StepResult) -> str:
     parts.append("</div>")
     if step.message:
         parts.append(f'<p class="message">{escape(step.message)}</p>')
+    failed = step.status is StepStatus.FAILED
+    # With times on both, the log goes between the agent's screens instead of after them.
+    together = bool(step.turns and step.logs and step.started and step.turns[0].time)
     if step.turns:
-        is_open = " open" if step.status is StepStatus.FAILED else ""
         tokens = f" · {step.usage.total:,} tokens" if step.usage.total else ""
+        log = f" · log: {_lines(len(step.logs))}" if together else ""
         parts.append(
-            f"<details{is_open}><summary>Agent trace: {len(step.turns)} "
-            f"turn{'s' if len(step.turns) != 1 else ''}{tokens}</summary>"
+            f'<details class="trace"{" open" if failed else ""}><summary>Agent trace: '
+            f"{len(step.turns)} turn{'s' if len(step.turns) != 1 else ''}{tokens}{log}</summary>"
         )
-        parts.extend(_turn(turn) for turn in step.turns)
+        parts.append(_timeline(step) if together else "".join(_turn(t) for t in step.turns))
         parts.append("</details>")
-    if step.logs:
-        parts.append(_log(step.logs, step.status is StepStatus.FAILED))
+    if step.logs and not together:
+        parts.append(_log(step.logs, failed, step.started))
     if step.screenshot:
         parts.append(_img(step.screenshot, f"Screen after step {step.index}", "shot"))
+        if step.started and step.duration:
+            parts.append(f'<p class="when">Screen after the step, at +{step.duration:.2f}s</p>')
     parts.append("</section>")
     return "".join(parts)
 

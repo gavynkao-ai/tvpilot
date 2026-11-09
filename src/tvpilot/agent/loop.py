@@ -58,6 +58,7 @@ class AgentTurn:
     duration: float
     usage: Usage
     note: str = ""
+    time: float = 0.0  # when the screenshot was taken, in seconds since the epoch (like logs)
 
 
 @dataclass
@@ -95,6 +96,7 @@ class VisionAgent:
         should_stop: Callable[[], bool] = lambda: False,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,  # stamps turns, to line them up with logs
     ) -> None:
         self.device = device
         self.screen = screen
@@ -104,6 +106,7 @@ class VisionAgent:
         self._should_stop = should_stop
         self._sleep = sleep
         self._clock = clock
+        self._wall_clock = wall_clock
 
     def achieve(self, goal: str, *, max_steps: int | None = None) -> AgentResult:
         """Navigate until the model reports the goal is visible, or a limit is hit."""
@@ -126,6 +129,7 @@ class VisionAgent:
             return False, "stopped"
         started = self._clock()
         frame = self._stable_frame(state.previous if state.pressed_last else None)
+        seen_at = self._wall_clock()
         current = signature(frame)
         notes: list[str] = []
         if (
@@ -166,6 +170,7 @@ class VisionAgent:
                 duration=self._clock() - started,
                 usage=usage,
                 note=" ".join(notes),
+                time=seen_at,
             ),
         )
         if action.action in ("done", "fail"):
@@ -196,6 +201,7 @@ class VisionAgent:
         result = AgentResult(statement, success=False, message="")
         started = self._clock()
         image = encode_jpeg(self._stable_frame(), max_width=s.image_width, quality=s.jpeg_quality)
+        seen_at = self._wall_clock()
         try:
             verdict, usage = self._ask(
                 CHECK_SYSTEM, check_prompt(statement), image, VERDICT_SCHEMA, Verdict
@@ -212,6 +218,7 @@ class VisionAgent:
                 action="pass" if verdict.passed else "fail",
                 duration=self._clock() - started,
                 usage=usage,
+                time=seen_at,
             ),
         )
         return self._finish(result, verdict.passed, verdict.reason)

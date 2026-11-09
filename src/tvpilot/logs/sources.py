@@ -3,6 +3,8 @@
 =========================================  ============================================
 ``serial:/dev/ttyUSB0`` or ``/dev/ttyUSB0``  UART, 115200 baud
 ``serial:COM3?baud=921600``                  UART at another speed (``COM3`` alone works)
+``serial:COM3?bits=7&parity=E&stop=2``       other framing (default 8N1)
+``serial:COM3?flow=rtscts``                  flow control: rtscts, xonxoff, or dsrdtr
 ``telnet://192.168.1.20``                    Telnet, port 23
 ``telnet://192.168.1.20:8085``               another port (e.g. a Roku debug console)
 ``ssh://root@192.168.1.20``                  an SSH shell
@@ -23,6 +25,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from tvpilot.logs.transports import (
     LogError,
+    SerialSettings,
     SerialTransport,
     SSHTransport,
     TelnetTransport,
@@ -30,6 +33,7 @@ from tvpilot.logs.transports import (
 )
 
 DEFAULT_BAUD = 115200
+SERIAL_OPTIONS = ("baud", "bits", "parity", "stop", "flow")
 _WINDOWS_PORT = re.compile(r"^COM\d+$", re.IGNORECASE)
 
 
@@ -89,14 +93,28 @@ def _serial(text: str) -> SerialTransport:
     if not port:
         raise LogError(f"{text!r} needs a port: serial:/dev/ttyUSB0 or serial:COM3")
     options = {key: values[-1] for key, values in parse_qs(query).items()}
-    unknown = set(options) - {"baud"}
+    unknown = set(options) - set(SERIAL_OPTIONS)
     if unknown:
-        raise LogError(f"unknown serial option {sorted(unknown)[0]!r}: use baud")
+        raise LogError(
+            f"unknown serial option {sorted(unknown)[0]!r}: use {', '.join(SERIAL_OPTIONS)}"
+        )
     try:
         baud = int(options.get("baud", DEFAULT_BAUD))
     except ValueError as e:
         raise LogError(f"invalid baud rate in {text!r}") from e
-    return SerialTransport(port, baud)
+    try:
+        bits = int(options.get("bits", "8"))
+        stop = float(options.get("stop", "1"))
+    except ValueError as e:
+        raise LogError(f"invalid data or stop bits in {text!r}") from e
+    settings = SerialSettings(
+        baud=baud,
+        bits=bits,
+        parity=options.get("parity", "N").upper()[:1] or "N",
+        stop=stop,
+        flow=options.get("flow", "none").lower(),
+    )
+    return SerialTransport(port, settings=settings)
 
 
 @dataclass(frozen=True)

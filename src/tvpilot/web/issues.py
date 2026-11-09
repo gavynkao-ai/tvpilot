@@ -1,8 +1,9 @@
 """The Issues tab: known-bad screens (patterns), watching the screen for them, and the issues.
 
 Patterns come from an uploaded video or image (sent as the raw request body, so no multipart
-parser is needed) or from the live screen. A found issue is announced on the event feed as
-``{"type": "issue"}`` so every open page can notify.
+parser is needed) or from the live screen. Log triggers are regular expressions for debug log
+lines. A found issue is announced on the event feed as ``{"type": "issue"}`` so every open page
+can notify.
 """
 
 import tempfile
@@ -19,10 +20,13 @@ from tvpilot.issues import (
     IssueError,
     IssueStore,
     IssueWatcher,
+    LogTriggerStore,
     PatternError,
     PatternStore,
+    TriggerError,
 )
 from tvpilot.issues.patterns import IMAGE_SUFFIXES
+from tvpilot.issues.triggers import TRIGGERS_FILE
 from tvpilot.video.frames import FrameError
 
 if TYPE_CHECKING:
@@ -39,6 +43,7 @@ class Issues:
         self.data_dir = data_dir
         self.patterns = PatternStore(data_dir / "patterns")
         self.issues = IssueStore(data_dir / "issues")
+        self.triggers = LogTriggerStore(data_dir / TRIGGERS_FILE)
         self.watcher: IssueWatcher | None = None
 
     def close(self) -> None:
@@ -54,6 +59,17 @@ class PatternChange(BaseModel):
     name: str | None = Field(default=None, max_length=80)
     threshold: float | None = Field(default=None, ge=0.5, le=1.0)
     min_hits: int | None = Field(default=None, ge=1, le=20)
+    enabled: bool | None = None
+
+
+class TriggerRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    pattern: str = Field(min_length=1, max_length=300)
+
+
+class TriggerChange(BaseModel):
+    name: str | None = Field(default=None, max_length=80)
+    pattern: str | None = Field(default=None, max_length=300)
     enabled: bool | None = None
 
 
@@ -83,9 +99,13 @@ def start_watching(state: "WebState") -> None:
     """Start the watcher (once there is a screen and a pattern); announce it on the feed."""
     issues = _store(state)
     if state.screen is None:
-        raise HTTPException(404, "no screen source: start tvpilot serve with --screen")
-    if not issues.patterns.all():
-        raise HTTPException(400, "add a pattern first: upload a video or use the screen")
+        raise HTTPException(404, "no screen source: choose one under Connection")
+    try:
+        has_triggers = bool(issues.triggers.enabled())
+    except TriggerError as e:
+        raise HTTPException(500, str(e)) from e
+    if not issues.patterns.all() and not has_triggers:
+        raise HTTPException(400, "add a pattern (a video or the screen) or a log trigger first")
     if issues.watcher is None:
         issues.watcher = IssueWatcher(
             state.screen,
@@ -96,6 +116,7 @@ def start_watching(state: "WebState") -> None:
             on_issue=lambda issue: state.jobs.publish(issue_event(issue)),
             on_error=lambda message: state.jobs.publish({"type": "log", "message": message}),
             settings=state.watch_settings,
+            triggers=issues.triggers,
         )
     issues.watcher.start()
     state.jobs.publish({"type": "watch", "running": True})
@@ -109,6 +130,7 @@ def _store(state: "WebState") -> Issues:
 
 def add_issue_routes(app: FastAPI, state: "WebState") -> None:
     _add_pattern_routes(app, state)
+    _add_trigger_routes(app, state)
     _add_watch_routes(app, state)
     _add_issue_routes(app, state)
 
@@ -144,7 +166,7 @@ def _add_pattern_routes(app: FastAPI, state: "WebState") -> None:
     def pattern_from_screen(body: PatternFromScreen) -> dict[str, Any]:
         issues = store()
         if state.screen is None:
-            raise HTTPException(404, "no screen source: start tvpilot serve with --screen")
+            raise HTTPException(404, "no screen source: choose one under Connection")
         try:
             image = state.screen.capture()
             pattern = issues.patterns.add_images(body.name, [image], source="screen")
@@ -183,6 +205,41 @@ def _add_pattern_routes(app: FastAPI, state: "WebState") -> None:
             return store().patterns.remove_frame(pattern_id, frame).to_dict()
         except PatternError as e:
             raise HTTPException(400, str(e)) from e
+
+
+def _add_trigger_routes(app: FastAPI, state: "WebState") -> None:
+    def triggers() -> LogTriggerStore:
+        return _store(state).triggers
+
+    @app.get("/api/log-triggers")
+    def list_triggers() -> list[dict[str, Any]]:
+        try:
+            return [trigger.to_dict() for trigger in triggers().all()]
+        except TriggerError as e:
+            raise HTTPException(500, str(e)) from e
+
+    @app.post("/api/log-triggers")
+    def add_trigger(body: TriggerRequest) -> dict[str, Any]:
+        try:
+            return triggers().add(body.name, body.pattern).to_dict()
+        except TriggerError as e:
+            raise HTTPException(400, str(e)) from e
+
+    @app.patch("/api/log-triggers/{trigger_id}")
+    def change_trigger(trigger_id: str, body: TriggerChange) -> dict[str, Any]:
+        try:
+            return triggers().update(trigger_id, **body.model_dump()).to_dict()
+        except TriggerError as e:
+            status = 404 if "no log trigger" in str(e) else 400
+            raise HTTPException(status, str(e)) from e
+
+    @app.delete("/api/log-triggers/{trigger_id}")
+    def delete_trigger(trigger_id: str) -> dict[str, bool]:
+        try:
+            triggers().delete(trigger_id)
+        except TriggerError as e:
+            raise HTTPException(404, str(e)) from e
+        return {"ok": True}
 
 
 def _add_watch_routes(app: FastAPI, state: "WebState") -> None:

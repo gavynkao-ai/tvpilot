@@ -1,7 +1,13 @@
-"""Find Roku devices on the local network with SSDP."""
+"""Find Roku devices on the local network with SSDP.
+
+The search goes out on every network interface: a computer on a VPN as well as the TV's network
+would otherwise send it only where the default route points, and hear nothing.
+"""
 
 import socket
 import time
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import urlsplit
@@ -53,9 +59,58 @@ def parse_response(data: bytes) -> DiscoveredDevice | None:
     return DiscoveredDevice(location.hostname, location.port or ECP_PORT, headers.get("usn", ""))
 
 
-def discover(timeout: float = 3.0, *, sock: _UDPSocket | None = None) -> list[DiscoveredDevice]:
-    """Broadcast an SSDP search and collect Roku replies until ``timeout`` seconds pass."""
-    udp = sock or socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+def local_addresses() -> list[str]:
+    """This computer's IPv4 addresses, without loopback and link-local ones."""
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+    except OSError:
+        return []
+    addresses = {str(info[4][0]) for info in infos}
+    return sorted(a for a in addresses if not a.startswith(("127.", "169.254.")))
+
+
+def _socket_on(address: str | None) -> _UDPSocket:
+    """A UDP socket whose multicast goes out on the interface with ``address`` (None: default)."""
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    if address is not None:
+        try:
+            udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(address))
+            udp.bind((address, 0))
+        except OSError:
+            udp.close()
+            raise
+    return udp
+
+
+def discover(
+    timeout: float = 3.0,
+    *,
+    sock: _UDPSocket | None = None,
+    addresses: Sequence[str] | None = None,
+    open_socket: Callable[[str | None], _UDPSocket] = _socket_on,
+) -> list[DiscoveredDevice]:
+    """Send an SSDP search and collect Roku replies until ``timeout`` seconds pass.
+
+    With ``sock`` the search uses that socket only; otherwise it goes out on each of
+    ``addresses`` (default: :func:`local_addresses`) at once, and on the default interface.
+    """
+    if sock is not None:
+        return _search(sock, timeout)
+    sockets = []
+    for address in [None, *(local_addresses() if addresses is None else addresses)]:
+        try:
+            sockets.append(open_socket(address))
+        except OSError:
+            continue  # an interface that is going away, or has no multicast
+    found: dict[str, DiscoveredDevice] = {}
+    with ThreadPoolExecutor(max_workers=max(1, len(sockets))) as pool:
+        for devices in pool.map(lambda udp: _search(udp, timeout), sockets):
+            for device in devices:
+                found.setdefault(device.host, device)
+    return sorted(found.values(), key=lambda device: device.host)
+
+
+def _search(udp: _UDPSocket, timeout: float) -> list[DiscoveredDevice]:
     found: dict[str, DiscoveredDevice] = {}
     try:
         udp.sendto(SEARCH_REQUEST, SSDP_ADDRESS)
@@ -69,6 +124,8 @@ def discover(timeout: float = 3.0, *, sock: _UDPSocket | None = None) -> list[Di
             device = parse_response(data)
             if device:
                 found.setdefault(device.host, device)
+    except OSError:
+        pass  # this interface cannot reach the network (others may)
     finally:
         udp.close()
     return sorted(found.values(), key=lambda device: device.host)

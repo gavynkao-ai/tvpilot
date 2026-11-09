@@ -5,6 +5,8 @@ lines, keeps the history, and reconnects when the connection drops.
 """
 
 import socket
+import threading
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 CONNECT_TIMEOUT = 5.0
@@ -42,23 +44,83 @@ class Transport(Protocol):
     def close(self) -> None: ...
 
 
+PARITIES = {"N": "none", "E": "even", "O": "odd", "M": "mark", "S": "space"}
+STOP_BITS = (1.0, 1.5, 2.0)
+DATA_BITS = (5, 6, 7, 8)
+FLOW_CONTROLS = ("none", "rtscts", "xonxoff", "dsrdtr")
+MAX_BAUD = 12_000_000
+
+
+@dataclass(frozen=True)
+class SerialSettings:
+    """How a UART is framed: 115200 8N1 without flow control unless the board says otherwise."""
+
+    baud: int = 115200
+    bits: int = 8
+    parity: str = "N"  # N, E, O, M, or S
+    stop: float = 1.0
+    flow: str = "none"  # none, rtscts (hardware), xonxoff (software), or dsrdtr
+
+    def __post_init__(self) -> None:
+        if not 0 < self.baud <= MAX_BAUD:
+            raise LogError(f"invalid baud rate {self.baud}")
+        if self.bits not in DATA_BITS:
+            raise LogError(f"data bits must be 5, 6, 7, or 8, not {self.bits}")
+        if self.parity not in PARITIES:
+            raise LogError(f"parity must be N, E, O, M, or S, not {self.parity!r}")
+        if self.stop not in STOP_BITS:
+            raise LogError(f"stop bits must be 1, 1.5, or 2, not {self.stop}")
+        if self.flow not in FLOW_CONTROLS:
+            raise LogError(f"flow control must be {', '.join(FLOW_CONTROLS)}, not {self.flow!r}")
+
+    @property
+    def frame(self) -> str:
+        """``8N1``, ``7E1.5``: data bits, parity, and stop bits, the way terminals write it."""
+        return f"{self.bits}{self.parity}{self.stop:g}"
+
+    def pyserial(self) -> dict[str, Any]:
+        """Keyword arguments (and attributes) for a pyserial port."""
+        return {
+            "baudrate": self.baud,
+            "bytesize": self.bits,
+            "parity": self.parity,
+            "stopbits": self.stop if self.stop == 1.5 else int(self.stop),  # noqa: PLR2004
+            "rtscts": self.flow == "rtscts",
+            "xonxoff": self.flow == "xonxoff",
+            "dsrdtr": self.flow == "dsrdtr",
+        }
+
+
 class SerialTransport:
     """A UART console through pyserial (optional extra: ``pip install 'tvpilot[serial]'``).
 
     ``port`` is a device name (``/dev/ttyUSB0``, ``COM3``) or any pyserial URL such as
-    ``loop://`` or ``rfc2217://host:port``.
+    ``loop://`` or ``rfc2217://host:port``. Besides bytes, a UART has controls: the framing can
+    change while it is open (:meth:`configure`), a break resets or interrupts many boards
+    (:meth:`send_break`), and the DTR and RTS lines often wire to a board's reset and boot pins
+    (:meth:`set_lines`).
     """
 
     newline = b"\r"  # what the Enter key sends on a terminal; bootloaders expect it too
 
-    def __init__(self, port: str, baud: int = 115200) -> None:
+    def __init__(
+        self, port: str, baud: int = 115200, *, settings: SerialSettings | None = None
+    ) -> None:
         self.port = port
-        self.baud = baud
+        self.settings = settings or SerialSettings(baud=baud)
         self._serial: Any = None
+        self._lock = threading.Lock()  # control changes come from other threads than reads
+
+    @property
+    def baud(self) -> int:
+        return self.settings.baud
 
     @property
     def label(self) -> str:
-        return f"serial {self.port} @ {self.baud}"
+        extra = "" if self.settings.frame == "8N1" else f" {self.settings.frame}"
+        if self.settings.flow != "none":
+            extra += f" {self.settings.flow}"
+        return f"serial {self.port} @ {self.baud}{extra}"
 
     def open(self) -> None:
         try:
@@ -66,14 +128,57 @@ class SerialTransport:
         except ImportError as e:
             raise LogError("serial ports need pyserial: pip install 'tvpilot[serial]'") from e
         try:
-            self._serial = serial.serial_for_url(self.port, baudrate=self.baud, timeout=0.2)
+            self._serial = serial.serial_for_url(self.port, timeout=0.2, **self.settings.pyserial())
         except (serial.SerialException, ValueError) as e:
             raise LogError(f"cannot open {self.port}: {e}") from e
+
+    def configure(self, settings: SerialSettings) -> None:
+        """Use new settings, at once if the port is open (and again whenever it reopens)."""
+        with self._lock:
+            if self._serial is not None:
+                try:
+                    for name, value in settings.pyserial().items():
+                        setattr(self._serial, name, value)
+                except (OSError, ValueError) as e:
+                    raise LogError(f"{self.port}: cannot change the settings: {e}") from e
+            self.settings = settings
+
+    def send_break(self, duration: float = 0.25) -> None:
+        """Hold the line low for ``duration`` seconds (a "break", like Tera Term's Alt+B)."""
+        port = self._require_open()
+        try:
+            port.send_break(duration=duration)
+        except (OSError, ValueError) as e:
+            raise LogError(f"{self.port}: cannot send a break: {e}") from e
+
+    def set_lines(self, *, dtr: bool | None = None, rts: bool | None = None) -> None:
+        port = self._require_open()
+        with self._lock:
+            try:
+                if dtr is not None:
+                    port.dtr = dtr
+                if rts is not None:
+                    port.rts = rts
+            except (OSError, ValueError) as e:
+                raise LogError(f"{self.port}: cannot set DTR/RTS: {e}") from e
+
+    def lines(self) -> dict[str, bool | None]:
+        """The control lines: DTR and RTS as set here, CTS, DSR, RI, and CD as the board drives
+        them (None where the port cannot tell)."""
+        port = self._require_open()
+        status: dict[str, bool | None] = {"dtr": port.dtr, "rts": port.rts}
+        for name in ("cts", "dsr", "ri", "cd"):
+            try:
+                status[name] = bool(getattr(port, name))
+            except (OSError, ValueError, NotImplementedError, AttributeError):
+                status[name] = None
+        return status
 
     def read(self, timeout: float) -> bytes:
         port = self._require_open()
         try:
-            port.timeout = timeout
+            if port.timeout != timeout:  # on Windows each change reconfigures the port
+                port.timeout = timeout
             data: bytes = port.read(max(1, port.in_waiting))
         except OSError as e:  # including serial.SerialException
             raise LogError(f"{self.port}: {e}") from e

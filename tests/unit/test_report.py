@@ -1,8 +1,10 @@
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 from tvpilot.agent import AgentTurn
 from tvpilot.llm import Usage
+from tvpilot.logs import LogLine
 from tvpilot.report import render_report, write_report
 from tvpilot.spec import RunResult, StepResult, StepStatus
 
@@ -50,7 +52,7 @@ def test_report_contents() -> None:
     assert "1,050 tokens" in html
     assert "goal: open &lt;Settings&gt;" in html
     assert "Home &lt;screen&gt;" in html
-    assert "<details open><summary>Agent trace: 1 turn · 1,050 tokens" in html
+    assert '<details class="trace" open><summary>Agent trace: 1 turn · 1,050 tokens' in html
     assert "<code>press Right</code>" in html
     assert "The screen is black" in html
     assert html.count("data:image/jpeg;base64,") == 2
@@ -64,5 +66,36 @@ def test_passing_report_collapses_traces(tmp_path: Path) -> None:
     write_report(path, result)
     html = path.read_text(encoding="utf-8")
     assert "PASSED · 1/1 steps" in html
-    assert "<details><summary>Agent trace: 1 turn</summary>" in html
+    assert '<details class="trace"><summary>Agent trace: 1 turn</summary>' in html
     assert "Thought:" not in html
+
+
+def test_log_lines_go_between_the_agents_screens() -> None:
+    def line(n: int, at: float, text: str) -> LogLine:
+        return LogLine(n, at, text, source="uart")
+
+    turns = tuple(
+        AgentTurn(i, JPEG, f"saw {i}", "", "press Right", 1.0, Usage(), time=at)
+        for i, at in [(1, 1001.0), (2, 1003.0)]
+    )
+    logs = (line(0, 1000.5, "boot ok"), line(1, 1002.25, "key Right"), line(2, 1004.0, "idle"))
+    step = StepResult(
+        1, "goal: open it", StepStatus.PASSED, 4.5, turns=turns, logs=logs, started=1000.0
+    )
+    step = replace(step, screenshot=JPEG)
+    html = render_report(RunResult("timeline", [step]))
+    order = [html.index(text) for text in ("boot ok", "Turn 1", "key Right", "Turn 2", "idle")]
+    assert order == sorted(order)
+    assert "Turn 1 · screen at +1.00s" in html
+    assert '<span class="at">  +2.25s</span>' in html
+    assert "Agent trace: 2 turns · log: 3 lines" in html
+    assert "<summary>Log:" not in html  # shown once, inside the trace
+    assert "Screen after the step, at +4.50s" in html
+
+
+def test_log_without_times_is_shown_as_before() -> None:
+    logs = (LogLine(0, 1000.5, "hello"),)
+    step = StepResult(1, "press Home", StepStatus.PASSED, 0.2, logs=logs)  # no start time
+    html = render_report(RunResult("old", [step]))
+    assert "<summary>Log: 1 line</summary>" in html
+    assert 'class="at"' not in html

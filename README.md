@@ -181,6 +181,34 @@ Opens `http://localhost:8000` with:
 - **Stop** any run or goal; it stops at the next step or agent turn.
 - An HTML **report** for every run.
 
+### Stand-alone executable
+
+To use the web UI without installing Python, build one file with PyInstaller (on the system it
+is for; it cannot cross-compile):
+
+```bash
+uv run --group build --all-extras python packaging/build.py    # → dist/tvpilot.exe
+```
+
+On Windows, double-clicking `packaging\build.bat` does the same and installs uv first if it is
+missing (uv then fetches Python and the dependencies). The *Executable* GitHub workflow builds
+it too, on version tags or by hand from the Actions tab.
+
+Double-click `tvpilot.exe` to open the UI **in its own desktop window** (WebView2 on Windows,
+WKWebView on macOS, GTK on Linux — nothing extra to install). It works in the folder it sits
+in: specs go in `specs/` (the examples are copied there on first start), and closing the
+window exits. With arguments it is the full CLI, for example
+`tvpilot.exe run specs\picture_mode.yaml --device sim`. From source, `tvpilot serve --window`
+shows the same window instead of opening a browser.
+
+**Everything is set up inside the window — no config files needed.** On first start it opens
+*Model settings*: pick a provider, paste your API key, click **Test**, and check *Remember on
+this computer* — the key is saved in your user folder, never shown again. The *Connection*
+dialog switches the TV at any time (search the network for Rokus, or use the built-in
+simulator). A `.env` file and `TVPILOT_DEVICE` remain available for deploying several test
+machines unattended, but nobody has to touch them. If the program ever stops with an error,
+the details are in `tvpilot-error.log` next to it.
+
 ### Chat
 
 The assistant sees the TV screen, the spec in the editor, and the last run: every step's result,

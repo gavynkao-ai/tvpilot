@@ -650,5 +650,5 @@ def test_serve_with_watch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     args = ["serve", "-d", "sim", "--specs", str(tmp_path), "--no-open", "--watch"]
     result = runner.invoke(app, [*args, "--data-dir", str(tmp_path / "data")])
     assert result.exit_code == 0, result.output
-    assert "Not watching: add a pattern first" in result.output
+    assert "Not watching: add a pattern" in result.output
     assert seen["watch"]["running"] is False

@@ -3,6 +3,8 @@
 Reference: https://developer.roku.com/docs/developer-program/dev-tools/external-control-api.md
 """
 
+import ipaddress
+import socket
 import time
 from collections.abc import Callable, Sequence
 from types import TracebackType
@@ -21,6 +23,43 @@ CONNECT_TIMEOUT = 3.0
 # few seconds while it reloads. Requests that never reached the TV are sent again after these
 # pauses; a keypress whose answer timed out is not, since the TV may have acted on it.
 RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0)
+
+
+def _lan_source(host: str) -> str | None:
+    """Return a local IPv4 address on the same subnet as ``host``, if any.
+
+    Corporate VPN clients often redirect private-subnet traffic into the tunnel,
+    which makes a TV on the LAN unreachable. Binding the connection to the LAN
+    interface's address bypasses the redirect. The narrowest prefix wins so a
+    /24 matches before a /16.
+    """
+    try:
+        target = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if not isinstance(target, ipaddress.IPv4Address) or target.is_loopback:
+        return None
+    for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_loopback or ip.is_link_local or ip.is_multicast:
+            continue
+        for prefix in (24, 20, 16):
+            if target in ipaddress.ip_network(f"{ip}/{prefix}", strict=False):
+                return str(ip)
+    return None
+
+
+def _default_source(host: str) -> str | None:
+    """Return the IPv4 address the OS would pick for ``host`` without binding."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect((host, ECP_PORT))
+            return str(sock.getsockname()[0])
+        finally:
+            sock.close()
+    except OSError:
+        return None
 
 
 class RokuDevice:
@@ -42,6 +81,19 @@ class RokuDevice:
             base_url=self.base_url,
             timeout=httpx.Timeout(timeout, connect=min(timeout, CONNECT_TIMEOUT)),
         )
+        self._local = ""
+        if client is None:
+            # With a full VPN tunnel the OS picks the tunnel address and the TV is
+            # unreachable; explicitly bind to the LAN address instead.
+            lan = _default_source(host)
+            self._local = _lan_source(host) or ""
+            if self._local and self._local != lan:
+                self._client.close()
+                self._client = httpx.Client(
+                    base_url=self.base_url,
+                    timeout=httpx.Timeout(timeout, connect=min(timeout, CONNECT_TIMEOUT)),
+                    transport=httpx.HTTPTransport(local_address=self._local),
+                )
         self._retry_delays = RETRY_DELAYS if retry_delays is None else retry_delays
         self._sleep = sleep
 
