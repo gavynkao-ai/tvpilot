@@ -577,9 +577,6 @@ def serve(
     open_browser: Annotated[
         bool, typer.Option("--open/--no-open", help="Open the browser.")
     ] = True,
-    window: Annotated[
-        bool, typer.Option("--window", help="Show the UI in a desktop window, not a browser.")
-    ] = False,
     log: LogOption = None,
     log_dir: Annotated[
         Path | None,
@@ -599,16 +596,14 @@ def serve(
         host=host,
         port=port,
         open_browser=open_browser,
-        window=window,
         log=log,
         log_dir=log_dir,
         data_dir=data_dir,
         watch=watch,
-        quiet=False,
     )
 
 
-def _serve(  # noqa: PLR0912, PLR0915 - one option each, in order
+def _serve(
     *,
     device: str,
     screen: str | None,
@@ -617,19 +612,12 @@ def _serve(  # noqa: PLR0912, PLR0915 - one option each, in order
     host: str,
     port: int,
     open_browser: bool,
-    window: bool,
     log: Sequence[str] | None,
     log_dir: Path | None,
     data_dir: Path | None,
     watch: bool,
-    quiet: bool,
 ) -> None:
-    """Open the web UI: live screen, remote, runs, goals, and recording.
-
-    Also the entry point of the double-clicked executable, which calls it directly without
-    the CLI: click's Windows console handling breaks pywebview's message loop, so the
-    desktop window must not go through Typer.
-    """
+    """Open the web UI: live screen, remote, runs, goals, and recording."""
     from fastapi import HTTPException  # noqa: PLC0415
 
     from tvpilot.video.shared import LatestFrame  # noqa: PLC0415
@@ -637,10 +625,6 @@ def _serve(  # noqa: PLR0912, PLR0915 - one option each, in order
     from tvpilot.web.connection import Connection  # noqa: PLC0415
     from tvpilot.web.issues import Issues, start_watching  # noqa: PLC0415
     from tvpilot.web.logs import log_file_for  # noqa: PLC0415
-
-    def say(message: str) -> None:
-        if not quiet:
-            typer.echo(message)
 
     token = None if host in LOOPBACK_HOSTS else secrets.token_urlsafe(16)
     if log is None and device == SIM:
@@ -681,35 +665,22 @@ def _serve(  # noqa: PLR0912, PLR0915 - one option each, in order
             url = f"http://{'localhost' if host in LOOPBACK_HOSTS else host}:{port}/"
             if token:
                 url += f"?token={token}"
-                if not quiet:
-                    typer.secho(
-                        "Listening beyond localhost: anyone with this URL can control the TV.",
-                        fg=typer.colors.YELLOW,
-                    )
-            if window:
-                say(f"The TVPilot window is opening (also at {url}).")
-            else:
-                if not quiet:
-                    typer.secho(f"TVPilot is running at {url}  (Ctrl+C to stop)", bold=True)
-                if open_browser:
-                    threading.Timer(1.0, webbrowser.open, [url]).start()
+                typer.secho(
+                    "Listening beyond localhost: anyone with this URL can control the TV.",
+                    fg=typer.colors.YELLOW,
+                )
+            typer.secho(f"TVPilot is running at {url}  (Ctrl+C to stop)", bold=True)
+            if open_browser:
+                threading.Timer(1.0, webbrowser.open, [url]).start()
             stack.callback(state.logs.close_all)
             if watch:
                 try:
                     start_watching(state)
-                    say("Watching the screen for issues.")
+                    typer.echo("Watching the screen for issues.")
                 except HTTPException as e:
-                    if not quiet:
-                        typer.secho(f"Not watching: {e.detail}", fg=typer.colors.YELLOW)
-            if window:
-                from tvpilot.web.window import serve_in_window  # noqa: PLC0415
-
-                serve_in_window(state, host=host, port=port)
-            else:
-                run_server(state, host=host, port=port)
+                    typer.secho(f"Not watching: {e.detail}", fg=typer.colors.YELLOW)
+            run_server(state, host=host, port=port)
     except FrameError as e:
-        if quiet:
-            raise  # the launcher reports it (a windowed program has no console for typer.Exit)
         raise _fail(str(e)) from e
 
 

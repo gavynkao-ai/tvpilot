@@ -5,19 +5,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Added
-
-- A stand-alone executable (`packaging/build.py`, PyInstaller): double-click `tvpilot.exe` to
-  open the UI in its own desktop window (pywebview: WebView2 on Windows) without installing
-  Python or opening a browser. It keeps specs in `specs/` next to itself (seeded with the
-  examples), reads `.env` there, and uses `TVPILOT_DEVICE` (default: the simulator); closing
-  the window exits. With arguments it is the full `tvpilot` CLI. On Windows,
-  `packaging\build.bat` builds it in one double-click; the *Executable* workflow builds it on
-  GitHub. The new `gui` extra (`tvpilot[gui]`) installs pywebview, and `tvpilot serve --window`
-  shows the same window when running from source. Everything (API key, model, TV) is set up in
-  the window itself — Model settings and Connection — so a QA engineer needs no `.env` or
-  environment variables; those stay optional for unattended multi-machine deployments.
-
 ### Fixed
 
 - Web UI: scanning for cameras says how many it found and selects the first one, so its

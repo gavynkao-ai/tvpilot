@@ -38,9 +38,6 @@ capture = [
 ]
 serial = ["pyserial>=3.5"]
 ssh = ["paramiko>=3.4"]
-# The desktop window (serve --window, and the stand-alone executable's double-click mode).
-# pythonnet is the Windows backend of pywebview (WebView2).
-gui = ["pywebview>=6", "pythonnet>=3; sys_platform == 'win32'"]
 
 [project.urls]
 Homepage = "https://github.com/gavynkao-ai/tvpilot"
@@ -50,7 +47,6 @@ Issues = "https://github.com/gavynkao-ai/tvpilot/issues"
 tvpilot = "tvpilot.cli:app"
 
 [dependency-groups]
-build = ["pyinstaller>=6.10"]  # packaging/build.py: the stand-alone executable
 dev = [
     "mypy>=1.11",
     "opencv-python-headless>=5.0.0.93",
@@ -91,7 +87,7 @@ python_version = "3.11"
 files = ["src", "tests"]
 
 [[tool.mypy.overrides]]
-module = ["cv2", "webview"]
+module = ["cv2"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

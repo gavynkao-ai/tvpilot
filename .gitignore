@@ -37,7 +37,6 @@ PLAN.md
 CLAUDE.md
 CLAUDE.local.md
 .claude/
-buildwheels/
 
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/
