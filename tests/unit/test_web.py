@@ -300,6 +300,28 @@ def test_record_with_ai_and_unique_names(web: Harness) -> None:
     assert paths == ["open-2.yaml", "open-3.yaml"]  # open.yaml already exists
 
 
+def test_record_generation_uses_the_vision_model(web: Harness) -> None:
+    reply = {"name": "Open", "steps": [{"press": "Right"}]}
+    built: list[ScriptedModel] = []
+
+    def text_model() -> ScriptedModel:
+        raise AssertionError("recording generation must not use the text model")
+
+    def vision_model() -> ScriptedModel:
+        model = ScriptedModel([reply])
+        built.append(model)
+        return model
+
+    web.state.text_model_factory = text_model
+    web.state.model_factory = vision_model
+    web.client.post("/api/record/start")
+    web.client.post("/api/press", json={"keys": ["Right"]})
+    web.client.post("/api/record/stop", json={"ai": True})
+    assert web.finished()["status"] == "done"
+    assert len(built) == 1
+    assert built[0].calls[0].images  # keyframes were sent to the vision model
+
+
 def test_recordings_started_in_the_same_second_get_their_own_folders(web: Harness) -> None:
     folders = []
     for _ in range(2):
@@ -369,12 +391,27 @@ def test_chat_knows_the_last_run(web: Harness) -> None:
     )
     web.finished()
     assert web.state.last_run is not None
-    web.replies = [{"reply": "It failed."}]
+    web.replies = [{"reply": "It failed.", "action": {"type": "none"}}]
     web.client.post("/api/chat", json={"message": "Why?"})
     call = web.last_model.calls[0]
     assert 'Last run: "Bad": 0/1 steps passed.' in call.prompt
     assert "is the screen when step 1 failed." in call.prompt
     assert len(call.images) == 2  # the screen now, and where it failed
+
+
+def test_chat_uses_the_text_model_without_a_screen(web: Harness) -> None:
+    def vision() -> ScriptedModel:
+        raise AssertionError("no screenshot, so no vision model")
+
+    text = ScriptedModel(
+        [{"reply": "Pressing Home.", "action": {"type": "press", "keys": ["Home"]}}]
+    )
+    web.state.model_factory = vision
+    web.state.text_model_factory = lambda: text
+    web.state.screen = None
+    answer = web.client.post("/api/chat", json={"message": "Go home"}).json()
+    assert answer["action"] == {"type": "press", "keys": ["Home"]}
+    assert text.calls[0].images == ()
 
 
 def test_chat_errors(web: Harness) -> None:

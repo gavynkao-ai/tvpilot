@@ -4,8 +4,8 @@ The key stays on the server: no response ever contains it, only its last few cha
 """
 
 import io
-from dataclasses import asdict
-from typing import TYPE_CHECKING, Any
+from dataclasses import asdict, replace
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import FastAPI, HTTPException
 from PIL import Image
@@ -26,20 +26,25 @@ if TYPE_CHECKING:
 
 TEST_COLOR = "red"
 TEST_PROMPT = "What color is the square in this image? Answer with one word."
+TEST_TEXT_PROMPT = "Reply with the single word READY."
 
 
 class ModelListRequest(BaseModel):
     provider: str = Field(default="custom", max_length=40)
     base_url: str = Field(min_length=1, max_length=500)
     api_key: str | None = Field(default=None, max_length=1000)  # empty: the current key
+    kind: Literal["text", "vision"] = "vision"
 
 
 class ModelSettingsRequest(BaseModel):
     provider: str = Field(default="custom", max_length=40)
     base_url: str = Field(min_length=1, max_length=500)
-    model: str = Field(min_length=1, max_length=200)
+    model: str | None = Field(default=None, min_length=1, max_length=200)  # legacy alias
+    text_model: str | None = Field(default=None, min_length=1, max_length=200)
+    vision_model: str | None = Field(default=None, min_length=1, max_length=200)
     api_key: str | None = Field(default=None, max_length=1000)  # empty: keep the current key
     remember: bool = False
+    kind: Literal["text", "vision"] = "vision"  # only used by Test
 
 
 def add_settings_routes(app: FastAPI, state: "WebState") -> None:
@@ -67,7 +72,7 @@ def add_settings_routes(app: FastAPI, state: "WebState") -> None:
 
     @app.post("/api/settings/model/list")
     def list_models(body: ModelListRequest) -> dict[str, Any]:
-        """The provider's models that can read screenshots, for the model menu."""
+        """The provider's chat models, for the text and vision model menus."""
         base_url, api_key, provider = _endpoint(body.base_url, body.api_key, body.provider, state)
         settings = ModelSettings(base_url, "", api_key, provider)
         try:
@@ -75,26 +80,40 @@ def add_settings_routes(app: FastAPI, state: "WebState") -> None:
         except LLMError as e:
             raise HTTPException(502, str(e)) from e
         current = resolve_settings(override=state.model_settings)
-        in_use = current[0].model if current and current[0].base_url == base_url else None
+        in_use = None
+        if current and current[0].base_url == base_url:
+            in_use = current[0].text_model if body.kind == "text" else current[0].vision_model
         return {"models": models, "current": in_use}
 
     @app.post("/api/settings/model/test")
     def test_model(body: ModelSettingsRequest) -> dict[str, Any]:
-        """Send one small image to the model, to check the key, the model, and image support."""
+        """Send one small request: a text prompt to the text model, or an image to the vision
+        model (to check the key, the model, and image support)."""
         settings = _settings_from(body, state)
-        model = state.build_model(settings)
+        name = settings.text_model if body.kind == "text" else settings.vision_model
+        model = state.build_model(replace(settings, model=name))
         try:
-            reply = model.complete("You are a helpful assistant.", TEST_PROMPT, [_test_image()])
+            if body.kind == "text":
+                reply = model.complete("You are a helpful assistant.", TEST_TEXT_PROMPT)
+            else:
+                reply = model.complete("You are a helpful assistant.", TEST_PROMPT, [_test_image()])
         except LLMError as e:
-            return {"ok": False, "message": str(e)}
+            return {"ok": False, "message": str(e), "kind": body.kind}
         finally:
             model.close()
         text = reply.text.strip()
+        if body.kind == "text" and "ready" not in text.lower():
+            return {
+                "ok": False,
+                "message": f"{name} replied {text[:200]!r} instead of READY",
+                "kind": body.kind,
+            }
         return {
             "ok": True,
-            "sees_images": TEST_COLOR in text.lower(),
+            "sees_images": body.kind == "vision" and TEST_COLOR in text.lower(),
             "reply": text[:200],
-            "model": settings.model,
+            "model": name,
+            "kind": body.kind,
         }
 
 
@@ -115,6 +134,8 @@ def describe(state: "WebState") -> dict[str, Any]:
             provider=settings.provider,
             base_url=settings.base_url,
             model=settings.model,
+            text_model=settings.text_model,
+            vision_model=settings.vision_model,
             key_hint=settings.key_hint,
             has_key=bool(settings.api_key),
         )
@@ -123,7 +144,18 @@ def describe(state: "WebState") -> dict[str, Any]:
 
 def _settings_from(body: ModelSettingsRequest, state: "WebState") -> ModelSettings:
     base_url, api_key, provider = _endpoint(body.base_url, body.api_key, body.provider, state)
-    return ModelSettings(base_url, body.model.strip(), api_key, provider)
+    legacy = body.model.strip() if body.model else ""
+    text_model = body.text_model.strip() if body.text_model else legacy
+    vision_model = body.vision_model.strip() if body.vision_model else legacy
+    # A name left out keeps the one in use for this endpoint, so each Test button works while
+    # only its own model is chosen.
+    current = resolve_settings(override=state.model_settings)
+    if current is not None and current[0].base_url == base_url:
+        text_model = text_model or current[0].text_model
+        vision_model = vision_model or current[0].vision_model
+    if not text_model or not vision_model:
+        raise HTTPException(400, "choose both a text model and a vision model")
+    return ModelSettings(base_url, vision_model, api_key, provider, text_model=text_model)
 
 
 def _endpoint(

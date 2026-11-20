@@ -19,7 +19,7 @@ from tvpilot.generate.llm import SPEC_SCHEMA, STEP_FORMS, spec_from_model
 from tvpilot.llm.base import LLMError, Usage, VisionModel
 from tvpilot.llm.jsonutil import extract_json_object
 from tvpilot.spec.dump import dump_spec
-from tvpilot.spec.models import SpecError
+from tvpilot.spec.models import SpecError, TestSpec
 from tvpilot.spec.runner import RunResult, StepStatus
 
 MAX_MESSAGES = 20  # messages kept and sent back as context
@@ -85,7 +85,9 @@ thought, the screenshot), then propose a corrected spec if a spec change would f
 - Never say an action was done; say what will happen when they confirm it.
 - Reply in the language the user writes in. Be brief: a few sentences.
 
-Reply with one JSON object: {{"reply": "...", "action": {{"type": "none"}}}}."""
+Reply with one JSON object that always has both keys:
+{{"reply": "...", "action": {{"type": "none"}}}}. Use the concrete action's fields instead
+of "none" whenever the user asks you to do something on the TV or to write/edit a spec."""
 
 CHAT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -105,7 +107,7 @@ CHAT_SCHEMA: dict[str, Any] = {
             "required": ["type"],
         },
     },
-    "required": ["reply"],
+    "required": ["reply", "action"],
 }
 
 
@@ -224,10 +226,13 @@ class ChatSession:
             self._lock.release()
 
 
+ATTEMPTS = 2  # one try, then one more with the reason the first was rejected
+
+
 def _ask(model: VisionModel, prompt: str, images: Sequence[bytes]) -> ChatReply:
     usage = Usage()
     feedback = error = text = ""
-    for _ in range(2):
+    for attempt in range(ATTEMPTS):
         completion = model.complete(
             SYSTEM, prompt + feedback, images, json_schema=CHAT_SCHEMA, max_tokens=MAX_OUTPUT_TOKENS
         )
@@ -237,7 +242,12 @@ def _ask(model: VisionModel, prompt: str, images: Sequence[bytes]) -> ChatReply:
             if not isinstance(data, dict) or not isinstance(data.get("reply"), str):
                 raise ValueError('the reply needs a "reply" string')
             text = data["reply"].strip()
-            action = _validate_action(data.get("action"))
+            # Models that leave the action out often meant one (the user asked to press a key):
+            # ask once more, then take the answer as it is rather than lose it.
+            if data.get("action") is None and attempt < ATTEMPTS - 1:
+                raise ValueError('the reply needs an "action" object')
+            # Try the action first, then a JSON block the model may have left in its prose.
+            action = _validate_action(data.get("action"), reply=data["reply"])
         except (ValueError, SpecError) as e:
             error = str(e)
             feedback = (
@@ -253,7 +263,7 @@ def _ask(model: VisionModel, prompt: str, images: Sequence[bytes]) -> ChatReply:
     raise LLMError(f"the model did not give a usable reply: {error}")
 
 
-def _validate_action(raw: Any) -> dict[str, Any] | None:
+def _validate_action(raw: Any, *, reply: str = "") -> dict[str, Any] | None:
     """Check a proposed action and put it in a canonical form. Raises ValueError or SpecError."""
     if raw is None or (isinstance(raw, dict) and raw.get("type") in (None, "none")):
         return None
@@ -282,7 +292,31 @@ def _validate_action(raw: Any) -> dict[str, Any] | None:
             raise ValueError(f"keys not allowed: {', '.join(not_allowed)}")
         return {"type": "press", "keys": keys}
     if kind == "spec":
-        spec = spec_from_model(raw.get("spec"))
+        spec = _spec_from_action(raw, reply)
         summary = str(raw.get("summary") or "").strip() or spec.name
         return {"type": "spec", "summary": summary, "name": spec.name, "yaml": dump_spec(spec)}
     raise ValueError(f"unknown action type {kind!r}")
+
+
+def _spec_from_action(raw: dict[str, Any], reply: str) -> TestSpec:
+    """A valid spec from the action, or from a JSON block the model put in its reply.
+
+    Some providers ignore the response schema and return the spec as a Markdown string even
+    while naming a ``spec`` action. The text is still validated exactly like an object.
+    """
+    candidates = (raw.get("spec"), raw if "steps" in raw else None, reply)
+    errors: list[str] = []
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        try:
+            data = (
+                json.loads(extract_json_object(candidate))
+                if isinstance(candidate, str)
+                else candidate
+            )
+            return spec_from_model(data)
+        except (ValueError, SpecError) as e:  # JSONDecodeError is a ValueError
+            errors.append(str(e))
+    # The first error is about the spec the action named: the one worth telling the model.
+    raise ValueError(errors[0] if errors else "the spec action needs a valid spec")

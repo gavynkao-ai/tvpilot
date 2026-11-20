@@ -405,8 +405,7 @@
       <form id="model-form" method="dialog">
         <h2 id="model-title">Model settings</h2>
         <p class="muted small">
-          One vision model (it reads screenshots) does everything: goals, screen checks, writing
-          specs from recordings, and chat.
+          Text model: writing and editing specs. Vision model: goals, chat, and screen checks.
         </p>
         <p id="model-current" class="model-current"></p>
         <div class="field-grid">
@@ -414,11 +413,19 @@
           <select id="model-provider"></select>
           <label for="model-base-url">Base URL</label>
           <input id="model-base-url" type="text" placeholder="https://…/v1" autocomplete="off" spellcheck="false" />
-          <label for="model-select">Model</label>
+          <label for="text-model-select">Text model</label>
           <div class="model-pick">
-            <select id="model-select"></select>
-            <button id="model-reload" class="btn small" type="button" title="Reload the list" aria-label="Reload the list">↻</button>
-            <input id="model-name" type="text" autocomplete="off" spellcheck="false" aria-label="Model name" hidden />
+            <select id="text-model-select"></select>
+            <button id="text-model-reload" class="btn small" type="button" title="Reload the list" aria-label="Reload the list">↻</button>
+            <input id="text-model-name" type="text" name="text_model" autocomplete="off" spellcheck="false" aria-label="Text model name" hidden />
+            <button id="text-model-test" class="btn small" type="button">Test</button>
+          </div>
+          <label for="vision-model-select">Vision model</label>
+          <div class="model-pick">
+            <select id="vision-model-select"></select>
+            <button id="vision-model-reload" class="btn small" type="button" title="Reload the list" aria-label="Reload the list">↻</button>
+            <input id="vision-model-name" type="text" name="vision_model" autocomplete="off" spellcheck="false" aria-label="Vision model name" hidden />
+            <button id="vision-model-test" class="btn small" type="button">Test</button>
           </div>
           <label for="model-key">API key</label>
           <input id="model-key" type="password" autocomplete="off" spellcheck="false" />
@@ -433,7 +440,6 @@
         <div class="actions">
           <button id="model-forget" class="btn danger" type="button">Forget</button>
           <span class="spacer"></span>
-          <button id="model-test" class="btn" type="button">Test</button>
           <button id="model-close" class="btn" type="button">Close</button>
           <button id="model-save" class="btn primary" type="submit">Save</button>
         </div>

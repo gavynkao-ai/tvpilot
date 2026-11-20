@@ -5,7 +5,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- A separate text model next to the vision model. The vision model handles everything that sends
+  a screenshot. The text model handles `tvpilot edit` and web chat without a screen. Set it in
+  *Model settings*, which now has a menu and a **Test** button for each model, or with
+  `TVPILOT_LLM_TEXT_MODEL` and `TVPILOT_LLM_VISION_MODEL`. `TVPILOT_LLM_MODEL` and settings
+  saved by earlier versions still work and set both.
+
 ### Fixed
+
+- The chat proposes actions more reliably. A reply that leaves out the action is asked for once
+  more. A spec the model wrote into its reply text instead of the action is still found and
+  validated.
+- Web UI: two camera scans at the same moment no longer open cameras concurrently, which could
+  crash the capture backends on Windows.
 
 - Web UI: scanning for cameras says how many it found and selects the first one, so its
   preview shows (they were only added to the closed list). The live view no longer fails, and

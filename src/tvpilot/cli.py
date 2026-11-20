@@ -43,7 +43,7 @@ from tvpilot.issues import (
 )
 from tvpilot.issues.triggers import TRIGGERS_FILE
 from tvpilot.llm import LLMError
-from tvpilot.llm.config import SETUP_HINT, load_model
+from tvpilot.llm.config import SETUP_HINT, load_model, load_text_model
 from tvpilot.llm.openai_compat import OpenAICompatModel
 from tvpilot.logs import (
     CommandError,
@@ -386,8 +386,8 @@ def goal(
     _execute(spec, device, screen, model, report, log or ())
 
 
-def _require_model(model_name: str | None) -> OpenAICompatModel:
-    model = load_model(model=model_name)
+def _require_text_model(model_name: str | None) -> OpenAICompatModel:
+    model = load_text_model(model=model_name)
     if model is None:
         raise _fail(f"this needs a model: {SETUP_HINT}", EXIT_USAGE)
     model.on_retry = _print_retry
@@ -536,7 +536,7 @@ def edit(
         spec = load_spec(spec_file)
     except SpecError as e:
         raise _fail(str(e), EXIT_USAGE) from e
-    llm = _require_model(model)
+    llm = _require_text_model(model)
     try:
         edited = edit_spec(spec, instruction, llm)
     except (GenerationError, LLMError) as e:
@@ -644,6 +644,7 @@ def _serve(
                 screen=shared,
                 specs_dir=specs.resolve(),
                 model_factory=lambda: load_model(model=model),
+                text_model_factory=lambda: load_text_model(model=model),
                 describe=session.describe,
                 token=token,
                 log_dir=log_dir.resolve() if log_dir else None,

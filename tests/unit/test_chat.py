@@ -84,6 +84,18 @@ def test_spec_action_is_validated_and_dumped() -> None:
     assert answer.action["yaml"].startswith("name: Movie\nsteps:\n- press: Home\n")
 
 
+def test_spec_action_can_be_json_in_the_reply_text() -> None:
+    spec_text = """I will add this:
+```json
+{"name": "Home", "steps": [{"press": "Home"}]}
+```"""
+    model = ScriptedModel([{"reply": spec_text, "action": {"type": "spec", "spec": "{}"}}])
+    answer = ChatSession().ask(model, "write it")
+    assert answer.action is not None
+    assert answer.action["type"] == "spec"
+    assert answer.action["yaml"] == "name: Home\nsteps:\n- press: Home\n"
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -120,6 +132,38 @@ def test_unusable_replies_raise() -> None:
     with pytest.raises(LLMError, match="did not give a usable reply"):
         session.ask(ScriptedModel(["no json", {"answer": "wrong key"}]), "hi")
     assert session.messages == []
+
+
+def test_missing_action_is_retried_then_used() -> None:
+    model = ScriptedModel(
+        [
+            {"reply": "I will press Home once you confirm."},
+            reply("Ready to press Home.", type="press", keys=["Home"]),
+        ]
+    )
+    answer = ChatSession().ask(model, "Press Home")
+    assert answer.action == {"type": "press", "keys": ["Home"]}
+    assert answer.usage.total == 240
+    assert 'reply needs an "action" object' in model.calls[1].prompt
+
+
+def test_null_action_is_retried() -> None:
+    model = ScriptedModel(
+        [
+            {"reply": "I will press Home.", "action": None},
+            reply("Ready.", type="press", keys=["Home"]),
+        ]
+    )
+    answer = ChatSession().ask(model, "Press Home")
+    assert answer.action == {"type": "press", "keys": ["Home"]}
+    assert 'reply needs an "action" object' in model.calls[1].prompt
+
+
+def test_missing_action_twice_keeps_the_answer() -> None:
+    model = ScriptedModel([{"reply": "Hello!"}] * 2)
+    answer = ChatSession().ask(model, "hi")
+    assert (answer.text, answer.action) == ("Hello!", None)
+    assert len(model.calls) == 2
 
 
 def test_one_question_at_a_time() -> None:

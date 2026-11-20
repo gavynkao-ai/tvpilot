@@ -149,9 +149,17 @@ full trace.
 Other providers: set `TVPILOT_LLM_API_KEY`, `TVPILOT_LLM_BASE_URL`, and `TVPILOT_LLM_MODEL`.
 `--model` overrides the model for one run.
 
+TVPilot can use two models from the same provider. The **vision model** handles everything that
+sends a screenshot: goals, screen checks, chat while a screen is connected, and specs written from
+recordings. The **text model** handles text-only work: `tvpilot edit` and chat without a screen.
+A text model can be cheaper or faster since it never has to read images. Set them with
+`TVPILOT_LLM_VISION_MODEL` and `TVPILOT_LLM_TEXT_MODEL`. `TVPILOT_LLM_MODEL` fills whichever is
+not set, and with only one model set, it does both jobs.
+
 Or set it up in the web UI: **Model** in the top bar lets you pick a provider (Gemini, OpenAI,
-OpenRouter, Ollama, or another OpenAI-compatible endpoint), enter the model and key, and
-**Test** it with a small image. The key never goes back to the browser. **Remember on this
+OpenRouter, Ollama, or another OpenAI-compatible endpoint), choose the text and vision models
+and enter the key. **Test** checks each model: the text model with a short prompt, and the vision
+model with a small image. The key never goes back to the browser. **Remember on this
 computer** saves it to `~/.config/tvpilot/config.json` (`%APPDATA%\tvpilot` on Windows), outside
 your project, and the CLI uses it too. Environment variables and `.env` take precedence.
 

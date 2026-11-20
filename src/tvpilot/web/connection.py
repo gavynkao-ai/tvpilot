@@ -8,6 +8,7 @@ a job, a recording, or the issue watcher is using the current ones.
 
 import base64
 import re
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -36,6 +37,9 @@ PREVIEW_WIDTH = 320
 DISCOVER_SECONDS = 3.0
 MAX_PORT = 65535
 HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})")
+# Opening capture devices concurrently crashes the DirectShow/Media Foundation
+# backends on Windows; only one browser request may probe cameras at a time.
+CAMERA_SCAN_LOCK = threading.Lock()
 
 
 class DeviceRequest(BaseModel):
@@ -126,7 +130,8 @@ def add_connection_routes(app: FastAPI, state: "WebState") -> None:  # noqa: PLR
         connection = state.connection
         in_use = connection.camera_index
         try:
-            found = connection.find_cameras(skip=() if in_use is None else (in_use,))
+            with CAMERA_SCAN_LOCK:
+                found = connection.find_cameras(skip=() if in_use is None else (in_use,))
         except FrameError as e:
             raise HTTPException(503, str(e)) from e
         listed = [_camera(camera.index, camera.backend, camera.preview) for camera in found]

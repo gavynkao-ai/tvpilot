@@ -1749,14 +1749,21 @@ async function loadIssuesTab() {
 
 // --- model settings ----------------------------------------------------------------------------
 
-const MODEL_EXAMPLES = { gemini: "", openai: "gpt-4o", openrouter: "google/gemini-2.5-flash", ollama: "qwen2.5vl", custom: "" };
 const SOURCES = {
   web: "set on this page",
   environment: "from environment variables or .env",
   saved: "saved on this computer",
 };
+// The two model menus: text work (editing specs, chat without a screen) and anything that
+// sends a screenshot.
+const MODEL_KINDS = {
+  text: { select: "#text-model-select", input: "#text-model-name", reload: "#text-model-reload", test: "#text-model-test", name: "Text model name" },
+  vision: { select: "#vision-model-select", input: "#vision-model-name", reload: "#vision-model-reload", test: "#vision-model-test", name: "Vision model name" },
+};
 
-const models = { info: null };
+const models = { info: null, requests: { text: 0, vision: 0 } };
+
+const CUSTOM_MODEL = "__custom__";
 
 const provider = (id) => models.info?.providers.find((p) => p.id === id);
 
@@ -1764,14 +1771,18 @@ async function loadModelSettings() {
   models.info = await api("/api/settings/model");
   $("#model-dot").classList.toggle("ok", models.info.configured);
   $("#model-button").title = models.info.configured
-    ? t("Model: {model}", { model: models.info.model })
+    ? t("Text: {text} / Vision: {vision}", { text: models.info.text_model, vision: models.info.vision_model })
     : t("No model set up yet.");
   return models.info;
 }
 
 function describeModel(info) {
   if (!info.configured) return t("No model set up yet.");
-  let text = t("In use: {model} ({source})", { model: info.model, source: t(SOURCES[info.source]) });
+  let text = t("In use: text {text}, vision {vision} ({source})", {
+    text: info.text_model,
+    vision: info.vision_model,
+    source: t(SOURCES[info.source]),
+  });
   if (info.source === "environment") text += ` ${t("Environment variables (.env) take precedence when TVPilot starts.")}`;
   return text;
 }
@@ -1779,82 +1790,89 @@ function describeModel(info) {
 function updateKeyField() {
   const chosen = provider($("#model-provider").value);
   const key = $("#model-key");
-  const keep = models.info.has_key && models.info.base_url === $("#model-base-url").value.trim();
+  const keep = models.info?.has_key && models.info.base_url === $("#model-base-url").value.trim();
   if (chosen && !chosen.needs_key) key.placeholder = t("Not needed");
   else if (keep) key.placeholder = t("Set ({hint}). Leave empty to keep it.", { hint: models.info.key_hint || "…" });
   else key.placeholder = t("Paste your API key");
-  const example = MODEL_EXAMPLES[$("#model-provider").value];
-  $("#model-name").placeholder = example ? t("e.g. {example}", { example }) : t("Model name");
+  for (const [kind, fields] of Object.entries(MODEL_KINDS)) {
+    const example = chosen?.[`${kind}_model`];
+    $(fields.input).placeholder = example ? t("e.g. {example}", { example }) : t(fields.name);
+  }
 }
 
-const CUSTOM_MODEL = "__custom__";
-
-function showModelMessage(text) {
-  $("#model-select").replaceChildren(el("option", { value: "", text, disabled: "" }), el("option", { value: CUSTOM_MODEL, text: t("Other (type a name)…") }));
+function showModelMessage(kind, text) {
+  $(MODEL_KINDS[kind].select).replaceChildren(el("option", { value: "", text, disabled: "" }), el("option", { value: CUSTOM_MODEL, text: t("Other (type a name)…") }));
 }
 
-/** Fill the model menu, keeping ``wanted`` selected (added if the provider does not list it). */
-function fillModelSelect(ids, wanted, inUse) {
+/** Fill one model menu, keeping ``wanted`` selected (added if the provider does not list it). */
+function fillModelSelect(kind, ids, wanted, inUse) {
+  const fields = MODEL_KINDS[kind];
   const options = ids.map((id) => el("option", { value: id, text: id === inUse ? t("{model} (in use)", { model: id }) : id }));
   if (wanted && !ids.includes(wanted)) options.unshift(el("option", { value: wanted, text: t("{model} (not in the list)", { model: wanted }) }));
   options.push(el("option", { value: CUSTOM_MODEL, text: t("Other (type a name)…") }));
-  const select = $("#model-select");
+  const select = $(fields.select);
   select.replaceChildren(...options);
-  const suggested = provider($("#model-provider").value)?.model;
+  const suggested = provider($("#model-provider").value)?.[`${kind}_model`];
   select.value = wanted || (ids.includes(suggested) ? suggested : (ids[0] ?? CUSTOM_MODEL));
-  pickModel(select.value);
+  pickModel(kind, select.value);
 }
 
-function pickModel(value) {
+function pickModel(kind, value) {
+  const fields = MODEL_KINDS[kind];
   const custom = value === CUSTOM_MODEL;
-  $("#model-name").hidden = !custom;
+  $(fields.input).hidden = !custom;
   if (custom) {
-    $("#model-name").focus();
+    $(fields.input).focus();
   } else {
-    $("#model-name").value = value;
+    $(fields.input).value = value;
   }
 }
 
-let modelListRequest = 0;
-
-/** Ask the provider which models it offers (with the key in the form, or the one in use). */
-async function loadModelList() {
-  const wanted = $("#model-name").value.trim();
-  const body = { provider: $("#model-provider").value, base_url: $("#model-base-url").value.trim(), api_key: $("#model-key").value.trim() || null };
+/** Ask the provider which models it offers for text or vision (with the key in the form, or the one in use). */
+async function loadModelList(kind) {
+  const fields = MODEL_KINDS[kind];
+  const wanted = $(fields.input).value.trim();
+  const body = { provider: $("#model-provider").value, base_url: $("#model-base-url").value.trim(), api_key: $("#model-key").value.trim() || null, kind };
   if (!body.base_url) return;
-  const request = ++modelListRequest;
-  showModelMessage(t("Loading models…"));
-  $("#model-select").value = "";
+  const request = ++models.requests[kind];
+  showModelMessage(kind, t("Loading models…"));
+  $(fields.select).value = "";
   try {
     const result = await post("/api/settings/model/list", body);
-    if (request !== modelListRequest) return; // a newer request is on its way
-    fillModelSelect(result.models, wanted, result.current);
+    if (request !== models.requests[kind]) return; // a newer request is on its way
+    fillModelSelect(kind, result.models, wanted, result.current);
   } catch (error) {
-    if (request !== modelListRequest) return;
+    if (request !== models.requests[kind]) return;
     const needsKey = error.message.includes("API key");
-    showModelMessage(needsKey ? t("Enter the API key to see the models") : t("Cannot load the list"));
-    $("#model-select").value = wanted ? CUSTOM_MODEL : "";
-    if (wanted) pickModel(CUSTOM_MODEL);
+    showModelMessage(kind, needsKey ? t("Enter the API key to see the models") : t("Cannot load the list"));
+    $(fields.select).value = wanted || CUSTOM_MODEL;
+    pickModel(kind, $(fields.select).value);
     if (!needsKey) showModelResult("error", error.message);
   }
+}
+
+function loadModelLists() {
+  return Promise.all([loadModelList("text"), loadModelList("vision")]);
 }
 
 function chooseProvider(id) {
   const chosen = provider(id);
   if (!chosen) return;
   if (chosen.base_url) $("#model-base-url").value = chosen.base_url;
-  $("#model-name").value = chosen.model;
+  $("#text-model-name").value = chosen.text_model;
+  $("#vision-model-name").value = chosen.vision_model;
   updateKeyField();
-  loadModelList();
+  loadModelLists();
 }
 
-function fillModelForm(info) {
+function fillSplitModelForm(info) {
   const select = $("#model-provider");
   select.replaceChildren(...info.providers.map((p) => el("option", { value: p.id, text: t(p.label) })));
   select.value = info.provider ?? "gemini";
   const chosen = provider(select.value);
   $("#model-base-url").value = info.base_url ?? chosen?.base_url ?? "";
-  $("#model-name").value = info.model ?? chosen?.model ?? "";
+  $("#text-model-name").value = info.text_model ?? chosen?.text_model ?? "";
+  $("#vision-model-name").value = info.vision_model ?? chosen?.vision_model ?? "";
   $("#model-key").value = "";
   $("#model-remember").checked = info.saved;
   $("#model-path").textContent = info.saved_path;
@@ -1862,8 +1880,11 @@ function fillModelForm(info) {
   $("#model-forget").hidden = !(info.saved || info.source === "web");
   showModelResult("", "");
   updateKeyField();
-  $("#model-name").hidden = true;
-  loadModelList();
+  for (const kind of Object.keys(MODEL_KINDS)) {
+    $(MODEL_KINDS[kind].input).hidden = true;
+    $(MODEL_KINDS[kind].test).disabled = false;
+  }
+  loadModelLists();
 }
 
 function showModelResult(kind, text) {
@@ -1876,7 +1897,8 @@ function modelFormBody() {
   return {
     provider: $("#model-provider").value,
     base_url: $("#model-base-url").value.trim(),
-    model: $("#model-name").value.trim(),
+    text_model: $("#text-model-name").value.trim(),
+    vision_model: $("#vision-model-name").value.trim(),
     api_key: $("#model-key").value.trim() || null,
     remember: $("#model-remember").checked,
   };
@@ -1884,7 +1906,7 @@ function modelFormBody() {
 
 async function openModelSettings() {
   try {
-    fillModelForm(await loadModelSettings());
+    fillSplitModelForm(await loadModelSettings());
     $("#model-dialog").showModal();
   } catch (error) {
     toast(error.message);
@@ -1896,24 +1918,27 @@ function setUpModelSettings() {
   $("#model-close").addEventListener("click", () => $("#model-dialog").close());
   $("#model-provider").addEventListener("change", (event) => chooseProvider(event.target.value));
   $("#model-base-url").addEventListener("input", updateKeyField);
-  $("#model-base-url").addEventListener("change", loadModelList);
-  $("#model-key").addEventListener("change", loadModelList);
-  $("#model-reload").addEventListener("click", loadModelList);
-  $("#model-select").addEventListener("change", (event) => pickModel(event.target.value));
-  $("#model-test").addEventListener("click", async () => {
-    showModelResult("", t("Testing…"));
-    $("#model-test").disabled = true;
-    try {
-      const result = await post("/api/settings/model/test", modelFormBody());
-      if (!result.ok) showModelResult("error", t("Test failed: {message}", { message: result.message }));
-      else if (result.sees_images) showModelResult("ok", t("It works: {model} saw the red square in the test image.", { model: result.model }));
-      else showModelResult("warn", t('{model} answered "{reply}" but may not read images. Choose a vision model.', { model: result.model, reply: result.reply }));
-    } catch (error) {
-      showModelResult("error", error.message);
-    } finally {
-      $("#model-test").disabled = false;
-    }
-  });
+  $("#model-base-url").addEventListener("change", loadModelLists);
+  $("#model-key").addEventListener("change", loadModelLists);
+  for (const [kind, fields] of Object.entries(MODEL_KINDS)) {
+    $(fields.select).addEventListener("change", (event) => pickModel(kind, event.target.value));
+    $(fields.reload).addEventListener("click", () => loadModelList(kind));
+    $(fields.test).addEventListener("click", async () => {
+      showModelResult("", t("Testing…"));
+      $(fields.test).disabled = true;
+      try {
+        const result = await post("/api/settings/model/test", { ...modelFormBody(), kind });
+        if (!result.ok) showModelResult("error", t("Test failed: {message}", { message: result.message }));
+        else if (kind === "text") showModelResult("ok", t("It works: {model} answered READY.", { model: result.model }));
+        else if (result.sees_images) showModelResult("ok", t("It works: {model} saw the red square in the test image.", { model: result.model }));
+        else showModelResult("warn", t('{model} answered "{reply}" but may not read images. Choose a vision model.', { model: result.model, reply: result.reply }));
+      } catch (error) {
+        showModelResult("error", error.message);
+      } finally {
+        $(fields.test).disabled = false;
+      }
+    });
+  }
   $("#model-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     try {
@@ -1928,7 +1953,7 @@ function setUpModelSettings() {
   $("#model-forget").addEventListener("click", async () => {
     if (!window.confirm(t("Forget the key entered here and the saved settings?"))) return;
     try {
-      fillModelForm(await api("/api/settings/model", { method: "DELETE" }));
+      fillSplitModelForm(await api("/api/settings/model", { method: "DELETE" }));
       await loadModelSettings();
     } catch (error) {
       showModelResult("error", error.message);

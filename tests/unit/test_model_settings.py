@@ -21,6 +21,7 @@ from tvpilot.llm.config import (
     from_environment,
     load_model,
     load_saved,
+    load_text_model,
     resolve_settings,
     save_settings,
 )
@@ -42,6 +43,7 @@ def settings(**changes: str) -> ModelSettings:
 def test_nothing_configured() -> None:
     assert resolve_settings({}) is None
     assert load_model({}) is None
+    assert load_text_model({}) is None
     assert load_saved() is None
 
 
@@ -80,9 +82,47 @@ def test_environment_provider_detection() -> None:
     )
     assert found is not None
     assert found.provider == "openai"
+    assert found.text_model == found.vision_model == DEFAULT_MODEL  # OpenAI suggests none
     other = from_environment({"TVPILOT_LLM_API_KEY": "k", "TVPILOT_LLM_BASE_URL": "http://x/v1"})
     assert other is not None
     assert other.provider == "custom"
+    assert other.text_model == DEFAULT_MODEL
+    assert other.vision_model == DEFAULT_MODEL
+
+
+def test_environment_text_and_vision_models_are_separate() -> None:
+    env = {
+        "TVPILOT_LLM_API_KEY": "k",
+        "TVPILOT_LLM_BASE_URL": "http://x/v1",
+        "TVPILOT_LLM_MODEL": "legacy",
+        "TVPILOT_LLM_TEXT_MODEL": "text-1",
+        "TVPILOT_LLM_VISION_MODEL": "vision-1",
+    }
+    found = from_environment(env)
+    assert found is not None
+    assert (found.model, found.text_model, found.vision_model) == ("vision-1", "text-1", "vision-1")
+    text, vision = load_text_model(env), load_model(env)
+    assert text is not None
+    assert vision is not None
+    assert (text.name, vision.name) == ("text-1", "vision-1")
+    override = load_text_model(env, model="forced")
+    assert override is not None
+    assert override.name == "forced"
+
+
+def test_legacy_environment_model_fills_both_and_explicit_values_win() -> None:
+    found = from_environment({"TVPILOT_LLM_API_KEY": "k", "TVPILOT_LLM_MODEL": "legacy"})
+    assert found is not None
+    assert (found.text_model, found.vision_model) == ("legacy", "legacy")
+    one = from_environment(
+        {
+            "TVPILOT_LLM_API_KEY": "k",
+            "TVPILOT_LLM_MODEL": "legacy",
+            "TVPILOT_LLM_TEXT_MODEL": "text-only",
+        }
+    )
+    assert one is not None
+    assert (one.text_model, one.vision_model) == ("text-only", "legacy")
 
 
 def test_save_load_forget() -> None:
@@ -197,9 +237,56 @@ def test_save_settings_for_this_server(client: TestClient, state: WebState) -> N
     assert KEY not in client.get("/api/settings/model").text
     assert state.model_settings is not None
     assert state.model_settings.api_key == KEY
+    assert (state.model_settings.text_model, state.model_settings.vision_model) == (
+        "vision-1",
+        "vision-1",
+    )
     assert client.get("/api/status").json()["model_configured"] is True
     model = state.make_model()
     assert isinstance(model, FakeModel)
+
+
+def test_save_split_models_and_make_the_right_model(client: TestClient, state: WebState) -> None:
+    response = client.put(
+        "/api/settings/model",
+        json=body(model=None, text_model="text-1", vision_model="vision-1"),
+    )
+    assert response.status_code == 200
+    info = response.json()
+    assert (info["text_model"], info["vision_model"]) == ("text-1", "vision-1")
+    assert info["model"] == "vision-1"
+    assert state.model_settings is not None
+    state.make_text_model()
+    state.make_model()
+    made = state.built  # type: ignore[attr-defined]
+    assert [value.model for value in made[-2:]] == ["text-1", "vision-1"]
+
+
+def test_test_button_can_name_only_the_model_being_tested(
+    client: TestClient, state: WebState
+) -> None:
+    client.put(
+        "/api/settings/model",
+        json=body(model=None, text_model="text-1", vision_model="vision-1"),
+    )
+    response = client.post(
+        "/api/settings/model/test",
+        json={
+            "provider": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "vision_model": "vision-2",
+            "api_key": None,
+            "kind": "vision",
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["model"] == "vision-2"
+    tested = state.built[-1]  # type: ignore[attr-defined]
+    assert (tested.text_model, tested.vision_model, tested.model) == (
+        "text-1",
+        "vision-2",
+        "vision-2",
+    )
 
 
 def test_empty_key_keeps_the_current_one(client: TestClient, state: WebState) -> None:
@@ -227,13 +314,14 @@ def test_keyless_provider_and_validation(client: TestClient) -> None:
     assert unknown.json()["provider"] == "custom"
 
 
-def test_remember_and_forget(client: TestClient) -> None:
+def test_remember_and_forget(client: TestClient, state: WebState) -> None:
     info = client.put("/api/settings/model", json=body(remember=True)).json()
     assert info["saved"] is True
     assert info["saved_path"] == str(config_path())
     assert load_saved() == ModelSettings("https://api.openai.com/v1", "vision-1", KEY, "openai")
     forgotten = client.delete("/api/settings/model").json()
     assert forgotten["configured"] is False
+    assert state.model_settings is None
     assert forgotten["saved"] is False
     assert load_saved() is None
 
@@ -256,8 +344,34 @@ def test_save_failure(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> No
 
 def test_model_test_sends_an_image(client: TestClient, state: WebState) -> None:
     result = client.post("/api/settings/model/test", json=body()).json()
-    assert result == {"ok": True, "sees_images": True, "reply": "Red.", "model": "vision-1"}
+    assert result == {
+        "ok": True,
+        "sees_images": True,
+        "reply": "Red.",
+        "model": "vision-1",
+        "kind": "vision",
+    }
     assert state.model_settings is None  # testing does not apply the settings
+
+
+def test_text_model_test_does_not_send_an_image(client: TestClient, state: WebState) -> None:
+    built: list[ModelSettings] = []
+
+    def build(value: ModelSettings) -> FakeModel:
+        built.append(value)
+        return FakeModel(["READY."])
+
+    state.build_model = build
+    payload = body(model=None, text_model="text-1", vision_model="vision-1", kind="text")
+    result = client.post("/api/settings/model/test", json=payload).json()
+    assert result == {
+        "ok": True,
+        "sees_images": False,
+        "reply": "READY.",
+        "model": "text-1",
+        "kind": "text",
+    }
+    assert built[-1].model == "text-1"
 
 
 def test_model_test_reports_blind_models_and_errors(client: TestClient, state: WebState) -> None:
@@ -272,7 +386,7 @@ def test_model_test_reports_blind_models_and_errors(client: TestClient, state: W
     blind = client.post("/api/settings/model/test", json=body()).json()
     assert (blind["ok"], blind["sees_images"]) == (True, False)
     failed = client.post("/api/settings/model/test", json=body()).json()
-    assert failed == {"ok": False, "message": "401 Unauthorized: bad key"}
+    assert failed == {"ok": False, "message": "401 Unauthorized: bad key", "kind": "vision"}
     assert all(model.closed for model in made)
     assert made[0].calls[0].images  # the test image was sent
 
@@ -282,7 +396,7 @@ def test_chat_uses_the_settings_from_the_page(client: TestClient, state: WebStat
     assert no_model.status_code == 400
     assert "Model settings" in no_model.json()["detail"]
     client.put("/api/settings/model", json=body())
-    state.build_model = lambda _: FakeModel([{"reply": "Hello!"}])
+    state.build_model = lambda _: FakeModel([{"reply": "Hello!", "action": {"type": "none"}}])
     reply = client.post("/api/chat", json={"message": "hi"})
     assert reply.status_code == 200, reply.text
     assert reply.json()["reply"] == "Hello!"
@@ -339,6 +453,20 @@ def test_model_list_uses_the_key_in_use(client: TestClient, state: WebState) -> 
     assert seen[1].api_key == KEY  # the key in use, never sent back
     other = client.post("/api/settings/model/list", json=body(base_url="https://x/v1", api_key=""))
     assert other.status_code == 400
+
+
+def test_model_list_marks_the_model_in_use_for_each_kind(
+    client: TestClient, state: WebState
+) -> None:
+    client.put("/api/settings/model", json=body(model=None, text_model="b", vision_model="a"))
+    state.list_models = lambda _: ["a", "b"]
+    listing = {"provider": "openai", "base_url": "https://api.openai.com/v1"}
+    text = client.post("/api/settings/model/list", json={**listing, "kind": "text"}).json()
+    vision = client.post("/api/settings/model/list", json=listing).json()
+    assert (text, vision) == (
+        {"models": ["a", "b"], "current": "b"},
+        {"models": ["a", "b"], "current": "a"},
+    )
 
 
 def test_model_list_errors(client: TestClient, state: WebState) -> None:

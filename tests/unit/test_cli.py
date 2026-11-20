@@ -138,8 +138,9 @@ AI_SPEC = "name: AI\nsteps:\n  - goal: Open Settings\n    max_steps: 3\n"
 
 
 def use_model(monkeypatch: pytest.MonkeyPatch, replies: list[Any]) -> None:
-    """Swap the real LLM for canned replies, and make the agent skip its settle waits."""
+    """Swap both model loaders for canned replies, and skip the agent's settle waits."""
     monkeypatch.setattr(cli, "load_model", lambda model=None: ScriptedModel(replies))
+    monkeypatch.setattr(cli, "load_text_model", lambda model=None: ScriptedModel(replies))
     fast = AgentSettings(settle_timeout=0, settle_interval=0, key_delay=0)
     monkeypatch.setattr(cli, "VisionAgent", partial(VisionAgent, settings=fast))
 

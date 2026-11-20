@@ -3,12 +3,18 @@
 Precedence:
 
 1. Settings passed in (the web UI's Model settings, for the running server).
-2. ``TVPILOT_LLM_API_KEY`` with ``TVPILOT_LLM_BASE_URL`` (default: Gemini) and
-   ``TVPILOT_LLM_MODEL`` — any OpenAI-compatible endpoint; or ``GEMINI_API_KEY`` for Gemini.
-   A ``.env`` file counts as the environment.
+2. ``TVPILOT_LLM_API_KEY`` with ``TVPILOT_LLM_BASE_URL`` (default: Gemini) and the model
+   names — any OpenAI-compatible endpoint; or ``GEMINI_API_KEY`` for Gemini. A ``.env`` file
+   counts as the environment.
 3. The settings saved from the web UI with "Remember on this computer", in
    ``~/.config/tvpilot/config.json`` (``%APPDATA%\\tvpilot`` on Windows; ``TVPILOT_CONFIG_DIR``
    overrides). The file is outside any project, so it cannot be committed by accident.
+
+There are two models. The vision model does everything that sends a screenshot (goals, screen
+checks, chat with a screen, specs written from recordings); the text model does text-only work
+(``tvpilot edit``, chat without a screen). ``TVPILOT_LLM_VISION_MODEL`` and
+``TVPILOT_LLM_TEXT_MODEL`` name them; ``TVPILOT_LLM_MODEL`` fills whichever is not set, and a
+missing text model is the vision model.
 """
 
 import contextlib
@@ -40,12 +46,13 @@ class Provider:
     id: str
     label: str
     base_url: str
-    model: str = ""  # suggested model; empty when the user should choose
+    vision_model: str = ""  # suggested models; empty when the user should choose
+    text_model: str = ""
     needs_key: bool = True
 
 
 PROVIDERS: tuple[Provider, ...] = (
-    Provider("gemini", "Google Gemini", GEMINI_BASE_URL, DEFAULT_MODEL),
+    Provider("gemini", "Google Gemini", GEMINI_BASE_URL, DEFAULT_MODEL, DEFAULT_MODEL),
     Provider("openai", "OpenAI", "https://api.openai.com/v1"),
     Provider("openrouter", "OpenRouter", "https://openrouter.ai/api/v1"),
     Provider("ollama", "Ollama (local)", "http://localhost:11434/v1", needs_key=False),
@@ -56,12 +63,26 @@ LOCAL_KEY = "local"  # sent to providers that need no key, such as Ollama
 
 @dataclass(frozen=True)
 class ModelSettings:
-    """Where to send requests, and the key. Never shown or logged with the key."""
+    """Where to send requests, the two model names, and the key.
+
+    ``model`` is the one a client built from these settings talks to: the vision model unless
+    replaced (``load_text_model`` swaps in the text model). Empty model names are filled in
+    from each other, so settings from before the split keep working. Never shown or logged
+    with the key.
+    """
 
     base_url: str
     model: str
     api_key: str
     provider: str = "custom"
+    text_model: str = ""
+    vision_model: str = ""
+
+    def __post_init__(self) -> None:
+        vision = self.vision_model or self.model
+        object.__setattr__(self, "vision_model", vision)
+        object.__setattr__(self, "text_model", self.text_model or vision)
+        object.__setattr__(self, "model", self.model or vision)
 
     @property
     def key_hint(self) -> str:
@@ -73,7 +94,8 @@ class ModelSettings:
     def __repr__(self) -> str:  # keep the key out of tracebacks and logs
         return (
             f"ModelSettings(provider={self.provider!r}, base_url={self.base_url!r}, "
-            f"model={self.model!r}, api_key={'<set>' if self.api_key else '<empty>'})"
+            f"text_model={self.text_model!r}, vision_model={self.vision_model!r}, "
+            f"api_key={'<set>' if self.api_key else '<empty>'})"
         )
 
 
@@ -97,13 +119,14 @@ def load_saved() -> ModelSettings | None:
         data = json.loads(config_path().read_text(encoding="utf-8"))["llm"]
         settings = ModelSettings(
             base_url=str(data["base_url"]),
-            model=str(data["model"]),
+            model=str(data.get("vision_model") or data.get("model") or ""),
             api_key=str(data.get("api_key", "")),
             provider=str(data.get("provider", "custom")),
+            text_model=str(data.get("text_model") or ""),
         )
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
-    return settings if settings.base_url and settings.model else None
+    return settings if settings.base_url and settings.vision_model else None
 
 
 def save_settings(settings: ModelSettings) -> Path:
@@ -134,11 +157,17 @@ def from_environment(env: Mapping[str, str] | None = None) -> ModelSettings | No
     if not api_key:
         return None
     base_url = env.get("TVPILOT_LLM_BASE_URL") or GEMINI_BASE_URL
+    provider = next((p for p in PROVIDERS if p.base_url == base_url), None)
+    legacy = env.get("TVPILOT_LLM_MODEL")
+    vision = env.get("TVPILOT_LLM_VISION_MODEL") or legacy
+    vision = vision or (provider.vision_model if provider else "") or DEFAULT_MODEL
+    text = env.get("TVPILOT_LLM_TEXT_MODEL") or legacy or (provider.text_model if provider else "")
     return ModelSettings(
         base_url=base_url,
-        model=env.get("TVPILOT_LLM_MODEL") or DEFAULT_MODEL,
+        model=vision,
         api_key=api_key,
-        provider=next((p.id for p in PROVIDERS if p.base_url == base_url), "custom"),
+        provider=provider.id if provider else "custom",
+        text_model=text,
     )
 
 
@@ -195,7 +224,7 @@ def load_model(
     model: str | None = None,
     settings: ModelSettings | None = None,
 ) -> OpenAICompatModel | None:
-    """Build the configured model, or return ``None`` if none is configured.
+    """Build the configured vision model, or return ``None`` if none is configured.
 
     ``model`` replaces the model name of whichever settings are used.
     """
@@ -203,4 +232,21 @@ def load_model(
     if resolved is None:
         return None
     found = resolved[0]
-    return build_model(replace(found, model=model) if model else found)
+    return build_model(replace(found, model=model or found.vision_model))
+
+
+def load_text_model(
+    env: Mapping[str, str] | None = None,
+    *,
+    model: str | None = None,
+    settings: ModelSettings | None = None,
+) -> OpenAICompatModel | None:
+    """Build the configured text model, or return ``None`` if none is configured.
+
+    ``model`` replaces the model name of whichever settings are used.
+    """
+    resolved = resolve_settings(env, override=settings)
+    if resolved is None:
+        return None
+    found = resolved[0]
+    return build_model(replace(found, model=model or found.text_model))

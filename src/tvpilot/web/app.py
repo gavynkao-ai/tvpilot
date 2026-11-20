@@ -13,7 +13,7 @@ import secrets
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from types import FrameType
@@ -89,6 +89,7 @@ class WebState:
     screen: FrameSource | None
     specs_dir: Path
     model_factory: Callable[[], ManagedModel | None]
+    text_model_factory: Callable[[], ManagedModel | None] | None = None  # model_factory if None
     describe: Callable[[], str] | None = None
     token: str | None = None  # required on every request when set
     agent_settings: AgentSettings | None = None
@@ -112,10 +113,19 @@ class WebState:
     commands: CommandStore | None = None  # saved console commands for the Logs tab
 
     def make_model(self) -> ManagedModel | None:
-        """A new model from the web UI's settings, else from ``model_factory``."""
+        """A new vision model from the web UI's settings, else from ``model_factory``."""
         if self.model_settings is not None:
-            return self.build_model(self.model_settings)
+            settings = self.model_settings
+            return self.build_model(replace(settings, model=settings.vision_model))
         return self.model_factory()
+
+    def make_text_model(self) -> ManagedModel | None:
+        """A new text model from the web UI's settings, else from ``text_model_factory``
+        (``model_factory`` when there is none)."""
+        if self.model_settings is not None:
+            settings = self.model_settings
+            return self.build_model(replace(settings, model=settings.text_model))
+        return (self.text_model_factory or self.model_factory)()
 
 
 class PressRequest(BaseModel):
@@ -405,7 +415,7 @@ def _add_recording_routes(app: FastAPI, state: WebState) -> None:
 
         def body_fn(job: Job, publish: Callable[[Event], None]) -> dict[str, Any]:
             publish({"type": "log", "message": f"Recorded {summary}."})
-            model = state.make_model() if body.ai else None
+            model = state.make_model() if body.ai else None  # it sends keyframes: vision
             note = ""
             if model is not None:
                 publish({"type": "log", "message": f"Writing the spec with {model.name}…"})
@@ -452,7 +462,9 @@ def _add_chat_routes(app: FastAPI, state: WebState) -> None:
 
     @app.post("/api/chat")
     def chat(body: ChatRequest) -> dict[str, Any]:
-        model = state.make_model()
+        screenshot = _screenshot_for_model(state)
+        # With no screen to show, the question is text only: the text model answers it.
+        model = state.make_model() if screenshot else state.make_text_model()
         if model is None:
             raise HTTPException(400, f"the assistant needs a model: {SETUP_HINT}")
         model.on_retry = _retry_logger(state.jobs.publish)
@@ -460,7 +472,7 @@ def _add_chat_routes(app: FastAPI, state: WebState) -> None:
             reply = state.chat.ask(
                 model,
                 body.message,
-                screenshot=_screenshot_for_model(state),
+                screenshot=screenshot,
                 spec_text=body.spec_text,
                 last_run=state.last_run,
                 device=state.device_label,
