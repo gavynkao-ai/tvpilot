@@ -133,7 +133,10 @@ def test_watch_action_needs_sensible_minutes(minutes: Any) -> None:
             {"type": "trigger", "name": " Kernel  panic ", "pattern": r"Kernel panic|Oops:"},
             {"type": "trigger", "name": "Kernel panic", "pattern": r"Kernel panic|Oops:"},
         ),
-        ({"type": "pattern", "name": "Black screen"}, {"type": "pattern", "name": "Black screen"}),
+        (
+            {"type": "pattern", "name": "Black screen"},
+            {"type": "pattern", "name": "Black screen", "keys": []},
+        ),
         (
             {"type": "request", "summary": "Record the screen", "detail": "No recorder for video."},
             {"type": "request", "summary": "Record the screen", "detail": "No recorder for video."},
@@ -164,6 +167,107 @@ def test_setup_and_request_actions(action: dict[str, Any], expected: dict[str, A
 )
 def test_setup_actions_are_validated(action: dict[str, Any], error: str) -> None:
     answer = ChatSession().ask(ScriptedModel([{"reply": "OK.", "action": action}] * 2), "do it")
+    assert answer.action is None
+    assert error in answer.text
+
+
+def png() -> bytes:
+    return b"\xff\xd8fake-jpeg"
+
+
+def test_attachments_go_to_the_model_and_patterns_use_them() -> None:
+    from tvpilot.chat import ChatAttachment  # noqa: PLC0415
+
+    crash = ChatAttachment("a1b2c3d4", "image", "crash.png", (png(),))
+    clip = ChatAttachment("e5f6a7b8", "video", "hang.mp4", (png(), png(), png()))
+    action = {"type": "pattern", "name": "Crash", "attachment": "a1b2c3d4", "keys": ["play"]}
+    model = ScriptedModel([{"reply": "I will watch for it.", "action": action}])
+    session = ChatSession()
+    answer = session.ask(
+        model, "watch for this; pause when it shows", screenshot=png(), attachments=[crash, clip]
+    )
+    assert answer.action == {
+        "type": "pattern",
+        "name": "Crash",
+        "keys": ["Play"],
+        "attachment": "a1b2c3d4",
+    }
+    call = model.calls[0]
+    assert len(call.images) == 5  # the screen, the image, and three frames of the video
+    assert 'attached the image "crash.png" (attachment id a1b2c3d4): image 2.' in call.prompt
+    assert "(attachment id e5f6a7b8): images 3-5 (frames picked from it)" in call.prompt
+    assert session.messages[0]["attachments"] == ["a1b2c3d4", "e5f6a7b8"]
+
+
+def test_a_pattern_uses_the_only_attachment_when_the_id_is_left_out() -> None:
+    from tvpilot.chat import ChatAttachment  # noqa: PLC0415
+
+    only = ChatAttachment("a1b2c3d4", "image", "x.png", (png(),))
+    model = ScriptedModel([{"reply": "OK.", "action": {"type": "pattern", "name": "X"}}])
+    answer = ChatSession().ask(model, "watch this", attachments=[only])
+    assert answer.action is not None
+    assert answer.action["attachment"] == "a1b2c3d4"
+
+
+@pytest.mark.parametrize(
+    ("action", "error"),
+    [
+        ({"type": "pattern", "name": "X", "attachment": "deadbeef"}, "not one the user attached"),
+        ({"type": "pattern", "name": "X", "keys": ["PowerOff"]}, "keys not allowed: PowerOff"),
+        ({"type": "pattern", "name": "X", "keys": ["Up"] * 6}, "at most 5 keys"),
+    ],
+)
+def test_pattern_actions_are_checked(action: dict[str, Any], error: str) -> None:
+    answer = ChatSession().ask(ScriptedModel([{"reply": "OK.", "action": action}] * 2), "watch")
+    assert answer.action is None
+    assert error in answer.text
+
+
+SPECS = ["picture_mode.yaml", "launch_app.yaml"]
+
+
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [
+        (
+            {"type": "run", "path": "picture_mode.yaml", "repeat": 10},
+            {"type": "run", "path": "picture_mode.yaml", "repeat": 10, "stop_on_failure": False},
+        ),
+        (
+            {"type": "run", "path": "launch_app.yaml", "repeat": "50次", "stop_on_failure": True},
+            {"type": "run", "path": "launch_app.yaml", "repeat": 50, "stop_on_failure": True},
+        ),
+        ({"type": "run", "repeat": 3.0}, {"type": "run", "repeat": 3, "stop_on_failure": False}),
+    ],
+)
+def test_run_action(action: dict[str, Any], expected: dict[str, Any]) -> None:
+    model = ScriptedModel([{"reply": "Running it.", "action": action}])
+    answer = ChatSession().ask(
+        model, "循環測試 10 回", spec_text="name: X\nsteps:\n- press: Home\n", specs=SPECS
+    )
+    assert answer.action == expected
+    assert "Saved specs (for a run action's path): picture_mode.yaml, launch_app.yaml." in (
+        model.calls[0].prompt
+    )
+
+
+@pytest.mark.parametrize(
+    ("action", "editor", "error"),
+    [
+        ({"type": "run", "path": "nope.yaml", "repeat": 2}, "", "no saved spec 'nope.yaml'"),
+        ({"type": "run", "repeat": 2}, "", "the editor is empty"),
+        ({"type": "run", "path": "launch_app.yaml", "repeat": 0}, "", "repeat from 1 to 1000"),
+        ({"type": "run", "path": "launch_app.yaml", "repeat": 5000}, "", "repeat from 1 to 1000"),
+        ({"type": "run", "path": "launch_app.yaml", "repeat": True}, "", "repeat from 1 to 1000"),
+    ],
+)
+def test_run_action_is_checked(action: dict[str, Any], editor: str, error: str) -> None:
+    answer = ChatSession().ask(
+        ScriptedModel([{"reply": "OK.", "action": action}] * 2),
+        "run",
+        spec_text=editor,
+        specs=SPECS,
+    )
     assert answer.action is None
     assert error in answer.text
 

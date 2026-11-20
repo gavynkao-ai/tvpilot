@@ -71,6 +71,7 @@ from tvpilot.spec import (
     load_spec,
 )
 from tvpilot.spec.models import GoalStep
+from tvpilot.spec.rounds import run_rounds
 from tvpilot.spec.runner import SETTLE_QUIET, SIM_SETTLE_QUIET
 from tvpilot.video import (
     FrameError,
@@ -311,6 +312,9 @@ def _execute(
     model_name: str | None,
     report: Path | None,
     logs: Sequence[str] = (),
+    *,
+    rounds: int = 1,
+    stop_on_failure: bool = False,
 ) -> None:
     model = None
     if spec.needs_vision:
@@ -340,22 +344,39 @@ def _execute(
                 on_step=_print_step,
                 settle_quiet=SIM_SETTLE_QUIET if session.tv else SETTLE_QUIET,
             )
-            result = runner.run(spec)
+
+            def next_round(number: int, total: int) -> None:
+                if total > 1:
+                    typer.secho(f"Round {number} of {total}", bold=True)
+
+            loop = run_rounds(
+                lambda: runner.run(spec),
+                rounds,
+                stop_on_failure=stop_on_failure,
+                on_round=next_round,
+            )
     except FrameError as e:
         raise _fail(str(e)) from e
     finally:
         if model is not None:
             model.close()
 
+    failure = loop.first_failure
+    result = failure[1] if failure else loop.results[-1]  # the round worth a report
     passed = sum(step.status is StepStatus.PASSED for step in result.steps)
     summary = f"{passed}/{len(result.steps)} steps passed in {result.duration:.2f}s"
-    if result.usage.total:
-        summary += f", {result.usage.total:,} tokens"
-    typer.secho(summary, fg=typer.colors.GREEN if result.passed else typer.colors.RED)
+    if rounds > 1:
+        summary = loop.summary()
+    tokens = sum(r.usage.total for r in loop.results)
+    if tokens:
+        summary += f", {tokens:,} tokens"
+    typer.secho(summary, fg=typer.colors.GREEN if loop.all_passed else typer.colors.RED)
     if report:
         write_report(report, result, device=device, model=model.name if model else "")
-        typer.echo(f"Report: {report}")
-    if not result.passed:
+        typer.echo(
+            f"Report: {report}" + (f" (round {failure[0]})" if failure and rounds > 1 else "")
+        )
+    if not loop.all_passed:
         raise typer.Exit(EXIT_FAILED)
 
 
@@ -367,15 +388,30 @@ def run(
     model: ModelOption = None,
     report: ReportOption = None,
     log: LogOption = None,
+    repeat: Annotated[
+        int, typer.Option(min=1, max=1000, help="Run it this many times in a row (a loop test).")
+    ] = 1,
+    stop_on_failure: Annotated[
+        bool, typer.Option("--stop-on-failure", help="With --repeat: stop at the first failure.")
+    ] = False,
 ) -> None:
-    """Run a test spec."""
+    """Run a test spec, once or --repeat times."""
     try:
         spec = load_spec(spec_file)
     except SpecError as e:
         raise _fail(str(e), EXIT_USAGE) from e
     if spec.fail_on_log and not log:
         raise _fail("this spec checks the logs (fail_on_log): add --log SOURCE", EXIT_USAGE)
-    _execute(spec, device, screen, model, report, log or ())
+    _execute(
+        spec,
+        device,
+        screen,
+        model,
+        report,
+        log or (),
+        rounds=repeat,
+        stop_on_failure=stop_on_failure,
+    )
 
 
 @app.command()
@@ -629,6 +665,7 @@ def _serve(
 
     from tvpilot.video.shared import LatestFrame  # noqa: PLC0415
     from tvpilot.web import WebState, run_server  # noqa: PLC0415
+    from tvpilot.web.attachments import Attachments  # noqa: PLC0415
     from tvpilot.web.connection import Connection  # noqa: PLC0415
     from tvpilot.web.growth import Growth  # noqa: PLC0415
     from tvpilot.web.issues import Issues, start_watching  # noqa: PLC0415
@@ -659,6 +696,7 @@ def _serve(
                 simulator=session.tv,
                 issues=Issues(data_dir or default_data_dir()),
                 growth=Growth(data_dir or default_data_dir()),
+                attachments=Attachments((data_dir or default_data_dir()) / "attachments"),
                 commands=CommandStore((data_dir or default_data_dir()) / COMMANDS_FILE),
                 connection=Connection(
                     simulator=session.tv,
@@ -867,6 +905,7 @@ def watch(
                 logs=lambda: session.logs,
                 device=device,
                 on_issue=_print_issue,
+                press=session.device.press,
                 settings=WatchSettings(
                     interval=interval, cooldown=cooldown, frozen_after=frozen_after * 60
                 ),
@@ -926,6 +965,13 @@ def patterns_add(
     threshold: Annotated[
         float, typer.Option(min=0.5, max=1.0, help="Similarity (0.5-1) that counts as a match.")
     ] = 0.9,
+    press: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--press",
+            help="A remote key to press when it is seen (repeatable), e.g. Play to pause.",
+        ),
+    ] = None,
     data_dir: DataDirOption = None,
 ) -> None:
     """Add a pattern from a video (its distinct frames) or an image."""
@@ -933,7 +979,7 @@ def patterns_add(
         raise _fail(f"no such file: {file}", EXIT_USAGE)
     store = _pattern_store(data_dir)
     try:
-        pattern = store.add_file(name, file)
+        pattern = store.add_file(name, file, keys=press or [])
     except (PatternError, FeatureError) as e:
         raise _fail(str(e)) from e
     if threshold != pattern.threshold:

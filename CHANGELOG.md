@@ -7,6 +7,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Attach images and videos to a chat message (📎, paste, or drop). The model sees them (a few
+  distinct frames of a video). It can propose watching for one: a pattern made from the file
+  that presses keys the moment it appears (for example Play to pause), then saves the screen and
+  the log. Patterns have `keys` (web API, `tvpilot patterns add --press KEY`), and issues record
+  the keys pressed. Only the keys an agent may press are allowed.
+- Loop tests: run a spec several times in a row (`tvpilot run --repeat N [--stop-on-failure]`,
+  `repeat` in the web API, or ask the chat, which knows the saved specs). The summary counts the
+  rounds passed, and the report shows the first failed round.
+
 - Feature requests and self-growth. The chat can now add a log trigger, or remember the screen
   showing now as a known problem. When nothing it can do does what was asked, it offers to save
   a feature request, listed in the new **Requests** tab (`tvpilot requests`). **Implement with

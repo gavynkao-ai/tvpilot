@@ -80,6 +80,7 @@ class WatchChange(BaseModel):
 
 class PatternFromScreen(BaseModel):
     name: str = Field(min_length=1, max_length=80)
+    keys: list[str] = Field(default_factory=list, max_length=5)  # pressed when it is seen
 
 
 class PatternChange(BaseModel):
@@ -87,6 +88,7 @@ class PatternChange(BaseModel):
     threshold: float | None = Field(default=None, ge=0.5, le=1.0)
     min_hits: int | None = Field(default=None, ge=1, le=20)
     enabled: bool | None = None
+    keys: list[str] | None = Field(default=None, max_length=5)
 
 
 class TriggerRequest(BaseModel):
@@ -153,6 +155,8 @@ def start_watching(state: "WebState") -> None:
             on_error=lambda message: state.jobs.publish({"type": "log", "message": message}),
             settings=settings,
             triggers=issues.triggers,
+            # The TV connected when a pattern is seen (Connection can switch it meanwhile).
+            press=lambda key: state.device.press(key),  # noqa: PLW0108 - the TV then
         )
     issues.watcher.start()
     state.jobs.publish({"type": "watch", "running": True})
@@ -171,7 +175,7 @@ def add_issue_routes(app: FastAPI, state: "WebState") -> None:
     _add_issue_routes(app, state)
 
 
-def _add_pattern_routes(app: FastAPI, state: "WebState") -> None:
+def _add_pattern_routes(app: FastAPI, state: "WebState") -> None:  # noqa: PLR0915 - routes
     def store() -> Issues:
         return _store(state)
 
@@ -180,7 +184,9 @@ def _add_pattern_routes(app: FastAPI, state: "WebState") -> None:
         return [pattern.to_dict() for pattern in store().patterns.all()]
 
     @app.post("/api/patterns")
-    async def upload_pattern(request: Request, name: str, filename: str) -> dict[str, Any]:
+    async def upload_pattern(
+        request: Request, name: str, filename: str, keys: str = ""
+    ) -> dict[str, Any]:
         suffix = Path(filename).suffix.lower()
         if suffix not in IMAGE_SUFFIXES | VIDEO_SUFFIXES:
             kinds = ", ".join(sorted(IMAGE_SUFFIXES | VIDEO_SUFFIXES))
@@ -191,7 +197,12 @@ def _add_pattern_routes(app: FastAPI, state: "WebState") -> None:
             path = Path(tmp) / f"upload{suffix}"
             await _receive(request, path)
             try:
-                pattern = issues.patterns.add_file(name, path, source=Path(filename).name)
+                pattern = issues.patterns.add_file(
+                    name,
+                    path,
+                    source=Path(filename).name,
+                    keys=[key for key in keys.split(",") if key.strip()],
+                )
             except FeatureError as e:
                 raise HTTPException(501, str(e)) from e
             except PatternError as e:
@@ -205,11 +216,15 @@ def _add_pattern_routes(app: FastAPI, state: "WebState") -> None:
             raise HTTPException(404, "no screen source: choose one under Connection")
         try:
             image = state.screen.capture()
-            pattern = issues.patterns.add_images(body.name, [image], source="screen")
+            pattern = issues.patterns.add_images(
+                body.name, [image], source="screen", keys=body.keys
+            )
         except FrameError as e:
             raise HTTPException(503, str(e)) from e
         except FeatureError as e:
             raise HTTPException(501, str(e)) from e
+        except PatternError as e:
+            raise HTTPException(400, str(e)) from e
         return pattern.to_dict()
 
     @app.patch("/api/patterns/{pattern_id}")
@@ -217,7 +232,7 @@ def _add_pattern_routes(app: FastAPI, state: "WebState") -> None:
         try:
             pattern = store().patterns.update(pattern_id, **body.model_dump())
         except PatternError as e:
-            raise HTTPException(404, str(e)) from e
+            raise HTTPException(404 if str(e).startswith("no pattern") else 400, str(e)) from e
         return pattern.to_dict()
 
     @app.delete("/api/patterns/{pattern_id}")

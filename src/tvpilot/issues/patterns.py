@@ -5,6 +5,10 @@ Each pattern is a folder with ``pattern.json`` and its sample frames as JPEG fil
     patterns/
       3f2a9c1e/
         pattern.json    {"name": "Decoder crash", "threshold": 0.9, "min_hits": 2, ...}
+
+A pattern may name remote keys to press as soon as it is seen (``keys``, for example ``Play`` to
+pause the video, so the log shows what happens next). Only the keys an agent may press are
+allowed: never power or input switching.
         frame-01.jpg
         frame-02.jpg
 """
@@ -20,6 +24,8 @@ from typing import Any
 
 from PIL import Image
 
+from tvpilot.agent.actions import AGENT_KEYS, MAX_KEYS_PER_TURN
+from tvpilot.devices.keys import normalize_key
 from tvpilot.issues.features import FeatureError, Signature, _cv2, signature, similarity
 
 DEFAULT_THRESHOLD = 0.9
@@ -45,11 +51,31 @@ class Pattern:
     source: str = ""  # the uploaded file's name, or "screen"
     created: float = field(default_factory=time.time)
     frames: tuple[str, ...] = ()  # file names in the pattern's folder
+    keys: tuple[str, ...] = ()  # remote keys to press when it is seen
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["frames"] = list(self.frames)
+        data["keys"] = list(self.keys)
         return data
+
+
+def reaction_keys(keys: Sequence[str]) -> tuple[str, ...]:
+    """Keys to press when a pattern is seen, checked against what an agent may press.
+
+    Raises:
+        PatternError: for an unknown or forbidden key, or too many.
+    """
+    try:
+        names = tuple(normalize_key(str(key)) for key in keys)
+    except ValueError as e:
+        raise PatternError(str(e)) from e
+    forbidden = [key for key in names if key not in AGENT_KEYS]
+    if forbidden:
+        raise PatternError(f"keys not allowed: {', '.join(forbidden)}")
+    if len(names) > MAX_KEYS_PER_TURN:
+        raise PatternError(f"at most {MAX_KEYS_PER_TURN} keys")
+    return names
 
 
 @dataclass(frozen=True)
@@ -103,9 +129,17 @@ class PatternStore:
 
     # --- creating -----------------------------------------------------------------------------
 
-    def add_images(self, name: str, images: Sequence[Image.Image], *, source: str = "") -> Pattern:
+    def add_images(
+        self,
+        name: str,
+        images: Sequence[Image.Image],
+        *,
+        source: str = "",
+        keys: Sequence[str] = (),
+    ) -> Pattern:
         if not images:
             raise PatternError("a pattern needs at least one frame")
+        checked_keys = reaction_keys(keys)
         small = [_shrink(image) for image in images[:MAX_FRAMES]]
         names = [f"frame-{index:02d}.jpg" for index in range(1, len(small) + 1)]
         frames = [(file, signature(image)) for file, image in zip(names, small, strict=True)]
@@ -115,7 +149,11 @@ class PatternStore:
         for file, image in zip(names, small, strict=True):
             image.save(folder / file, format="JPEG", quality=90)
         pattern = Pattern(
-            pattern_id, name.strip() or "Pattern", source=source, frames=tuple(f for f, _ in frames)
+            pattern_id,
+            name.strip() or "Pattern",
+            source=source,
+            frames=tuple(f for f, _ in frames),
+            keys=checked_keys,
         )
         self._write(pattern)
         with self._lock:
@@ -123,16 +161,12 @@ class PatternStore:
             self._signatures[pattern_id] = frames
         return pattern
 
-    def add_file(self, name: str, path: Path, *, source: str = "") -> Pattern:
+    def add_file(
+        self, name: str, path: Path, *, source: str = "", keys: Sequence[str] = ()
+    ) -> Pattern:
         """A pattern from an image, or from the distinct frames of a video."""
         source = source or path.name
-        if path.suffix.lower() in IMAGE_SUFFIXES:
-            try:
-                with Image.open(path) as image:
-                    return self.add_images(name, [image.convert("RGB")], source=source)
-            except OSError as e:
-                raise PatternError(f"cannot read image {source}: {e}") from e
-        return self.add_images(name, distinct_frames(path), source=source)
+        return self.add_images(name, read_frames(path, source), source=source, keys=keys)
 
     # --- changing -----------------------------------------------------------------------------
 
@@ -144,9 +178,12 @@ class PatternStore:
         threshold: float | None = None,
         min_hits: int | None = None,
         enabled: bool | None = None,
+        keys: Sequence[str] | None = None,
     ) -> Pattern:
         pattern = self.get(pattern_id)
         changes: dict[str, Any] = {}
+        if keys is not None:
+            changes["keys"] = reaction_keys(keys)
         if name is not None and name.strip():
             changes["name"] = name.strip()
         if threshold is not None:
@@ -199,6 +236,10 @@ class PatternStore:
             try:
                 data = json.loads(file.read_text(encoding="utf-8"))
                 data["frames"] = tuple(data.get("frames", ()))
+                try:  # a hand-edited file may name a key that is not allowed: press none
+                    data["keys"] = reaction_keys(data.get("keys", ()))
+                except PatternError:
+                    data["keys"] = ()
                 pattern = Pattern(**data)
                 frames = []
                 for name in pattern.frames:
@@ -210,6 +251,17 @@ class PatternStore:
                 continue  # a damaged pattern is skipped, not fatal
             self._patterns[pattern.id] = pattern
             self._signatures[pattern.id] = frames
+
+
+def read_frames(path: Path, source: str = "") -> list[Image.Image]:
+    """An image as one frame, or the distinct frames of a video."""
+    if path.suffix.lower() in IMAGE_SUFFIXES:
+        try:
+            with Image.open(path) as image:
+                return [image.convert("RGB")]
+        except OSError as e:
+            raise PatternError(f"cannot read image {source or path.name}: {e}") from e
+    return distinct_frames(path)
 
 
 def distinct_frames(video: Path, *, fps: float = SAMPLE_FPS) -> list[Image.Image]:

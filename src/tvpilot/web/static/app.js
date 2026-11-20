@@ -500,10 +500,29 @@ function actionCard(action) {
       await loadIssuesTab();
     });
   } else if (action.type === "pattern") {
-    card.append(el("div", { class: "what", text: t("Remember this screen as a problem: {name}", { name: action.name }) }));
-    confirm(t("Add pattern"), async () => {
-      await post("/api/patterns/from-screen", { name: action.name });
+    const source = action.attachment ? t("the attached file") : t("the screen showing now");
+    const keys = action.keys?.length ? t(", press {keys}", { keys: action.keys.join(", ") }) : "";
+    card.append(el("div", { class: "what", text: t("Watch for {name} (from {source}): when it appears{keys}, save the screen and the log", { name: action.name, source, keys }) }));
+    if (action.attachment) card.append(el("div", { class: "thumbs" }, el("img", { src: `/api/chat/attachments/${action.attachment}/preview.jpg`, alt: "" })));
+    confirm(t("Add and start watching"), async () => {
+      if (action.attachment) {
+        await post("/api/patterns/from-attachment", { attachment: action.attachment, name: action.name, keys: action.keys ?? [] });
+      } else {
+        await post("/api/patterns/from-screen", { name: action.name, keys: action.keys ?? [] });
+        await post("/api/watch/start");
+      }
       await loadIssuesTab();
+    });
+  } else if (action.type === "run") {
+    const which = action.path ?? t("the spec in the editor");
+    const until = action.stop_on_failure ? t(" (stop at the first failure)") : "";
+    card.append(el("div", { class: "what", text: action.repeat > 1 ? t("Run {spec} {n} times{until}", { spec: which, n: action.repeat, until }) : t("Run {spec}", { spec: which }) }));
+    confirm(t("Run"), async () => {
+      const body = { repeat: action.repeat, stop_on_failure: action.stop_on_failure };
+      if (action.path) body.path = action.path;
+      else body.text = $("#spec-text").value;
+      await post("/api/run", body);
+      selectTab($("#tab-run"));
     });
   } else if (action.type === "request") {
     card.append(el("div", { class: "what", text: t("TVPilot cannot do this yet: {summary}", { summary: action.summary }) }));
@@ -529,9 +548,12 @@ function actionCard(action) {
   return card;
 }
 
-function addMessage(role, text, action = null) {
+function addMessage(role, text, action = null, attachments = []) {
   chatLog().querySelector(".chat-hint")?.remove();
   const item = el("li", { class: `msg ${role}`, text });
+  if (attachments.length) {
+    item.append(el("div", { class: "thumbs" }, ...attachments.map((id) => el("img", { src: `/api/chat/attachments/${id}/preview.jpg`, alt: t("Attachment") }))));
+  }
   if (action) item.append(actionCard(action));
   chatLog().append(item);
   chatLog().scrollTop = chatLog().scrollHeight;
@@ -540,15 +562,73 @@ function addMessage(role, text, action = null) {
 
 let chatAsked = ""; // the user's last message: kept on a feature request saved from its answer
 
+const chatFiles = []; // files waiting to go with the next message
+
+function renderChatFiles() {
+  const list = $("#chat-attachments");
+  list.hidden = !chatFiles.length;
+  list.replaceChildren(
+    ...chatFiles.map((file, index) => {
+      const remove = el("button", { class: "btn small", type: "button", text: "×", title: t("Remove"), "aria-label": t("Remove") });
+      remove.addEventListener("click", () => {
+        chatFiles.splice(index, 1);
+        renderChatFiles();
+      });
+      const thumb = file.type.startsWith("image/") ? el("img", { src: URL.createObjectURL(file), alt: "" }) : el("span", { text: "🎞" });
+      return el("li", {}, thumb, el("span", { text: file.name }), remove);
+    }),
+  );
+}
+
+function addChatFiles(files) {
+  for (const file of files) {
+    if (!file.type.startsWith("image/") && !file.type.startsWith("video/")) {
+      toast(t("Attach an image or a video."));
+      continue;
+    }
+    if (chatFiles.length >= 4) {
+      toast(t("At most 4 attachments per message."));
+      break;
+    }
+    chatFiles.push(file);
+  }
+  renderChatFiles();
+}
+
+async function uploadChatFiles() {
+  const ids = [];
+  for (const file of chatFiles) {
+    const name = file.name && file.name.includes(".") ? file.name : `pasted.${(file.type.split("/")[1] || "png").replace("jpeg", "jpg")}`;
+    const response = await fetch(`/api/chat/attachments?filename=${encodeURIComponent(name)}`, {
+      method: "POST",
+      body: file,
+      headers: { "Content-Type": "application/octet-stream" },
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || t("Cannot attach {name}", { name }));
+    ids.push(data.id);
+  }
+  return ids;
+}
+
 async function sendChat(message) {
   const text = message.trim();
   if (!text) return;
   chatAsked = text;
-  addMessage("user", text);
-  const typing = addMessage("assistant typing", "");
   $("#chat-send").disabled = true;
+  let attachments = [];
   try {
-    const reply = await post("/api/chat", { message: text, spec_text: $("#spec-text").value || null });
+    attachments = await uploadChatFiles();
+  } catch (error) {
+    $("#chat-send").disabled = false;
+    return toast(error.message);
+  }
+  chatFiles.length = 0;
+  renderChatFiles();
+  addMessage("user", text, null, attachments);
+  const typing = addMessage("assistant typing", "");
+  try {
+    const reply = await post("/api/chat", { message: text, spec_text: $("#spec-text").value || null, attachments });
     typing.remove();
     addMessage("assistant", reply.reply, reply.action);
   } catch (error) {
@@ -562,6 +642,30 @@ async function sendChat(message) {
 
 function setUpChat() {
   const input = $("#chat-input");
+  $("#chat-attach").addEventListener("click", () => $("#chat-file").click());
+  $("#chat-file").addEventListener("change", (event) => {
+    addChatFiles([...event.target.files]);
+    event.target.value = "";
+  });
+  input.addEventListener("paste", (event) => {
+    const files = [...(event.clipboardData?.files ?? [])];
+    if (files.length) {
+      event.preventDefault();
+      addChatFiles(files);
+    }
+  });
+  const panel = $("#panel-chat");
+  panel.addEventListener("dragover", (event) => {
+    if (![...(event.dataTransfer?.types ?? [])].includes("Files")) return;
+    event.preventDefault();
+    panel.classList.add("dragging");
+  });
+  panel.addEventListener("dragleave", () => panel.classList.remove("dragging"));
+  panel.addEventListener("drop", (event) => {
+    event.preventDefault();
+    panel.classList.remove("dragging");
+    addChatFiles([...(event.dataTransfer?.files ?? [])]);
+  });
   $("#chat-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const message = input.value;
@@ -585,7 +689,7 @@ function setUpChat() {
 
 async function loadChat() {
   const { messages } = await api("/api/chat");
-  for (const message of messages) addMessage(message.role, message.text, message.action);
+  for (const message of messages) addMessage(message.role, message.text, message.action, message.attachments ?? []);
 }
 
 // --- logs ------------------------------------------------------------------------------------
@@ -1549,7 +1653,12 @@ function renderPatterns() {
           el("label", { class: "threshold" }, t("Threshold"), threshold),
           remove,
         ),
-        el("div", { class: "meta", text: t("{count} frames from {source}", { count: pattern.frames.length, source: pattern.source || "?" }) }),
+        el("div", {
+          class: "meta",
+          text:
+            t("{count} frames from {source}", { count: pattern.frames.length, source: pattern.source || "?" }) +
+            (pattern.keys?.length ? t(" · presses {keys} when seen", { keys: pattern.keys.join(", ") }) : ""),
+        }),
         frames,
       ),
     );
@@ -1643,7 +1752,8 @@ function renderIssues() {
               ? t("{time} · log: {line} · {lines} log lines", { time: formatDate(issue.created), line: issue.trigger, lines: issue.log_lines })
               : issue.kind === "frozen"
               ? t("{time} · {lines} log lines", { time: formatDate(issue.created), lines: issue.log_lines })
-              : t("{time} · similarity {score} · {lines} log lines", { time: formatDate(issue.created), score: issue.score.toFixed(2), lines: issue.log_lines }),
+              : t("{time} · similarity {score} · {lines} log lines", { time: formatDate(issue.created), score: issue.score.toFixed(2), lines: issue.log_lines }) +
+                (issue.pressed?.length ? t(" · pressed {keys}", { keys: issue.pressed.join(", ") }) : ""),
         }),
         el("div", { class: "buttons" }, details, status, remove),
       ),

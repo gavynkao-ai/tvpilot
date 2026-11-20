@@ -123,12 +123,20 @@
               <button class="chip" type="button">What is on the screen?</button>
               <button class="chip" type="button">Why did the last run fail?</button>
               <button class="chip" type="button">Write a test that sets the picture mode to Movie</button>
+              <button class="chip" type="button">Run picture_mode.yaml 10 times</button>
+              <button class="chip" type="button">Report it when the log shows a kernel panic</button>
+              <button class="chip" type="button">Report it if the screen does not change for 30 minutes</button>
+              <span class="muted small">Attach an image or a video (📎, paste, or drop it here) to have it watched for.</span>
             </li>
           </ol>
           <form id="chat-form" class="chat-form">
             <label for="chat-input" class="sr-only">Message</label>
             <textarea id="chat-input" rows="2" placeholder="Message the assistant (Enter to send, Shift+Enter for a new line)"></textarea>
+            <ul id="chat-attachments" class="chat-attachments" hidden></ul>
             <div class="chat-actions">
+              <input id="chat-file" type="file" accept="image/*,video/*" multiple hidden />
+              <button id="chat-attach" class="btn small" type="button" title="Attach an image or a video" aria-label="Attach an image or a video">📎</button>
+              <span class="spacer"></span>
               <button id="chat-clear" class="btn small" type="button">Clear</button>
               <button id="chat-send" class="btn primary" type="submit">Send</button>
             </div>

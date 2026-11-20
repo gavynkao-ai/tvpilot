@@ -184,6 +184,31 @@ const ZH = {
   "Add pattern": "新增問題畫面",
   "TVPilot cannot do this yet: {summary}": "TVPilot 目前還做不到：{summary}",
   "Save as a feature request": "存成功能需求",
+
+  // chat: attachments, watching for a screen, loop tests
+  "Run picture_mode.yaml 10 times": "把 picture_mode.yaml 循環測試 10 回",
+  "Report it when the log shows a kernel panic": "log 出現 kernel panic 時回報",
+  "Report it if the screen does not change for 30 minutes": "畫面超過 30 分鐘沒變化就回報",
+  "Attach an image or a video (📎, paste, or drop it here) to have it watched for.":
+    "附上圖片或影片（📎、貼上或拖曳到這裡），就能請它監控。",
+  "Attach an image or a video": "附加圖片或影片",
+  "Attach an image or a video.": "請附加圖片或影片。",
+  "At most 4 attachments per message.": "每則訊息最多 4 個附件。",
+  "Cannot attach {name}": "無法附加 {name}",
+  Remove: "移除",
+  Attachment: "附件",
+  "the attached file": "附加的檔案",
+  "the screen showing now": "目前的畫面",
+  ", press {keys}": "，按下 {keys}",
+  "Watch for {name} (from {source}): when it appears{keys}, save the screen and the log":
+    "監控「{name}」（來自{source}）：出現時{keys}，並保存畫面與 log",
+  "Add and start watching": "新增並開始監控",
+  "the spec in the editor": "編輯器裡的 spec",
+  " (stop at the first failure)": "（第一次失敗就停止）",
+  "Run {spec} {n} times{until}": "執行 {spec} {n} 回{until}",
+  "Run {spec}": "執行 {spec}",
+  " · pressed {keys}": " · 已按下 {keys}",
+  " · presses {keys} when seen": " · 出現時按下 {keys}",
   "Report a frozen screen after": "畫面靜止超過",
   min: "分鐘就回報",
   "(0 = off) The issue keeps the screen and the debug log from when it stopped changing.":

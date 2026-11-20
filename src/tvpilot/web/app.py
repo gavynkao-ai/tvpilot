@@ -56,9 +56,11 @@ from tvpilot.spec import (
     parse_spec,
 )
 from tvpilot.spec.models import GoalStep
+from tvpilot.spec.rounds import MAX_ROUNDS, run_rounds
 from tvpilot.spec.runner import SETTLE_QUIET, SIM_SETTLE_QUIET
 from tvpilot.video.frames import FrameError, FrameSource, encode_jpeg
 from tvpilot.video.shared import LatestFrame
+from tvpilot.web.attachments import Attachments, add_attachment_routes, resolve
 from tvpilot.web.connection import Connection, add_connection_routes
 from tvpilot.web.growth import Growth, add_growth_routes
 from tvpilot.web.issues import Issues, add_issue_routes
@@ -109,6 +111,7 @@ class WebState:
     list_models: Callable[[ModelSettings], list[str]] = fetch_models
     issues: Issues | None = None  # patterns, issues, and the watcher (``--data-dir``)
     growth: Growth | None = None  # feature requests and the coding agent
+    attachments: Attachments | None = None  # images and videos attached to chat messages
     watch_settings: WatchSettings | None = None
     closing: threading.Event = field(default_factory=threading.Event)  # the server is stopping
     connection: Connection = field(default_factory=Connection)  # switching the TV and screen
@@ -149,6 +152,8 @@ class SpecText(BaseModel):
 class RunRequest(BaseModel):
     path: str | None = None
     text: str | None = None  # unsaved editor contents; takes precedence over ``path``
+    repeat: int = Field(default=1, ge=1, le=MAX_ROUNDS)  # a loop test: rounds in a row
+    stop_on_failure: bool = False
 
 
 class GoalRequest(BaseModel):
@@ -159,6 +164,7 @@ class GoalRequest(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     spec_text: str | None = Field(default=None, max_length=100_000)  # the editor's contents
+    attachments: list[str] = Field(default_factory=list, max_length=4)  # ids from the upload
 
 
 class RecordStopRequest(BaseModel):
@@ -229,6 +235,7 @@ def create_app(state: WebState) -> FastAPI:
     add_connection_routes(app, state)
     add_issue_routes(app, state)
     add_growth_routes(app, state)
+    add_attachment_routes(app, state)
     return app
 
 
@@ -337,7 +344,8 @@ def _add_job_routes(app: FastAPI, state: WebState) -> None:
                 raise HTTPException(400, str(e)) from e
         else:
             raise HTTPException(400, "give a spec path or text")
-        return _start(state, "run", spec.name, _run_job(state, spec))
+        title = spec.name if body.repeat == 1 else f"{spec.name} x{body.repeat}"
+        return _start(state, "run", title, _run_job(state, spec, body.repeat, body.stop_on_failure))
 
     @app.post("/api/goal")
     def goal(body: GoalRequest) -> dict[str, Any]:
@@ -465,9 +473,10 @@ def _add_chat_routes(app: FastAPI, state: WebState) -> None:
 
     @app.post("/api/chat")
     def chat(body: ChatRequest) -> dict[str, Any]:
+        attachments = resolve(state, body.attachments)
         screenshot = _screenshot_for_model(state)
-        # With no screen to show, the question is text only: the text model answers it.
-        model = state.make_model() if screenshot else state.make_text_model()
+        # With nothing to look at, the question is text only: the text model answers it.
+        model = state.make_model() if screenshot or attachments else state.make_text_model()
         if model is None:
             raise HTTPException(400, f"the assistant needs a model: {SETUP_HINT}")
         model.on_retry = _retry_logger(state.jobs.publish)
@@ -479,6 +488,8 @@ def _add_chat_routes(app: FastAPI, state: WebState) -> None:
                 spec_text=body.spec_text,
                 last_run=state.last_run,
                 device=state.device_label,
+                attachments=attachments,
+                specs=_list_specs(state.specs_dir),
             )
         except ChatBusyError as e:
             raise HTTPException(409, str(e)) from e
@@ -627,7 +638,9 @@ def _turn_event(turn: AgentTurn) -> Event:
     }
 
 
-def _run_job(state: WebState, spec: TestSpec) -> JobBody:
+def _run_job(
+    state: WebState, spec: TestSpec, rounds: int = 1, stop_on_failure: bool = False
+) -> JobBody:
     def body(job: Job, publish: Callable[[Event], None]) -> dict[str, Any]:
         model: ManagedModel | None = None
         if spec.needs_vision:
@@ -651,7 +664,7 @@ def _run_job(state: WebState, spec: TestSpec) -> JobBody:
                     sleep=state.sleep,
                 )
             # No device lock here: while a job runs, the API rejects key presses (409).
-            result = Runner(
+            runner = Runner(
                 state.device,
                 agent=agent,
                 screen=state.screen,
@@ -660,20 +673,39 @@ def _run_job(state: WebState, spec: TestSpec) -> JobBody:
                 should_stop=job.stop_requested.is_set,
                 settle_quiet=SIM_SETTLE_QUIET if state.simulator else SETTLE_QUIET,
                 sleep=state.sleep,
-            ).run(spec)
+            )
+
+            def next_round(number: int, total: int) -> None:
+                if total > 1:
+                    publish({"type": "log", "message": f"Round {number} of {total}"})
+                    if number > 1:  # a fresh step list for each round
+                        publish({"type": "spec", "steps": [step.label() for step in spec.steps]})
+
+            loop = run_rounds(
+                lambda: runner.run(spec),
+                rounds,
+                stop_on_failure=stop_on_failure,
+                on_round=next_round,
+                should_stop=job.stop_requested.is_set,
+            )
         finally:
             if model is not None:
                 model.close()
+        failure = loop.first_failure
+        result = failure[1] if failure else loop.results[-1]  # the round worth reading
         state.last_run = describe_run(result)
         state.reports[job.id] = render_report(
             result, device=state.device_label, model=model.name if model else ""
         )
         passed = sum(step.status is StepStatus.PASSED for step in result.steps)
         summary = f"{passed}/{len(result.steps)} steps passed in {result.duration:.1f}s"
-        if result.usage.total:
-            summary += f", {result.usage.total:,} tokens"
+        if rounds > 1:
+            summary = loop.summary()
+        tokens = sum(r.usage.total for r in loop.results)
+        if tokens:
+            summary += f", {tokens:,} tokens"
         outcome: Literal["stopped", "passed", "failed"] = (
-            "stopped" if result.stopped else "passed" if result.passed else "failed"
+            "stopped" if loop.stopped else "passed" if loop.all_passed else "failed"
         )
         return {"status": outcome, "summary": summary, "report": f"/api/reports/{job.id}"}
 

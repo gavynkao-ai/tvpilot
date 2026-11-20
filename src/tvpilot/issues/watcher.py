@@ -68,6 +68,7 @@ class IssueWatcher:
         settings: WatchSettings | None = None,
         clock: Callable[[], float] = time.time,
         triggers: LogTriggerStore | None = None,
+        press: Callable[[str], None] | None = None,
     ) -> None:
         self.screen = screen
         self.patterns = patterns
@@ -77,6 +78,7 @@ class IssueWatcher:
         self.device = device
         self.on_issue = on_issue
         self.on_error = on_error
+        self.press = press  # presses a pattern's keys on the TV when it is seen
         self.settings = settings or WatchSettings()
         self._clock = clock
         self._hits: dict[str, int] = {}
@@ -223,6 +225,8 @@ class IssueWatcher:
         return self._announce(issue, now)
 
     def _raise(self, match: Match, image: Image.Image, now: float) -> Issue:
+        # React first, so the log collected afterwards shows what the keys did.
+        pressed = self._press(match.pattern.keys)
         lines = self._log_lines(now - self.settings.log_before, now)
         sample = self.patterns.frame_path(match.pattern.id, match.frame).read_bytes()
         issue = self.issues.create(
@@ -234,8 +238,24 @@ class IssueWatcher:
             sample=sample,
             log=_format(lines),
             log_lines=len(lines),
+            pressed=pressed,
         )
         return self._announce(issue, now)
+
+    def _press(self, keys: Sequence[str]) -> list[str]:
+        """Press the keys (already checked by the pattern store); return the ones pressed."""
+        pressed: list[str] = []
+        if self.press is None:
+            return pressed
+        for key in keys:
+            try:
+                self.press(key)
+            except Exception as e:  # the TV did not take it: report, keep watching
+                if self.on_error is not None:
+                    self.on_error(f"could not press {key}: {e}")
+                break
+            pressed.append(key)
+        return pressed
 
     def _announce(self, issue: Issue, now: float) -> Issue:
         """Collect the log that follows, and tell whoever listens."""

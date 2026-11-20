@@ -14,6 +14,7 @@ import shutil
 import sys
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -52,6 +53,7 @@ class Issue:
     log_lines: int = 0
     kind: Kind = "screen"
     trigger: str = ""  # with kind "log": the log line that raised it
+    pressed: list[str] = field(default_factory=list)  # keys pressed when it was raised
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -97,6 +99,7 @@ class IssueStore:
         log_lines: int,
         kind: Kind = "screen",
         trigger: str = "",
+        pressed: Sequence[str] = (),
     ) -> Issue:
         with self._lock:
             numbers = [int(folder.name) for folder in self._folders() if folder.name.isdigit()]
@@ -111,6 +114,7 @@ class IssueStore:
                 log_lines=log_lines,
                 kind=kind,
                 trigger=trigger,
+                pressed=list(pressed),
             )
             folder = self._folder(issue.id)
             folder.mkdir(parents=True)

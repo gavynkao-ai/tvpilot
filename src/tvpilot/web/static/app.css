@@ -310,7 +310,13 @@ pre.diff { margin: 0; max-height: 220px; overflow: auto; padding: 8px; border-ra
 pre.diff .add { color: var(--pass); }
 pre.diff .del { color: var(--fail); }
 .chat-form { display: grid; gap: 8px; }
-.chat-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.chat-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
+.chat-actions .spacer { flex: 1; }
+.chat-attachments { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.chat-attachments li { display: flex; align-items: center; gap: 6px; padding: 3px 6px; border: 1px solid var(--border); border-radius: 8px; font-size: 12px; }
+.chat-attachments img, .msg .thumbs img { width: 56px; height: 32px; object-fit: cover; border-radius: 4px; }
+.msg .thumbs { display: flex; gap: 4px; margin-top: 6px; }
+.chat.dragging .chat-log { outline: 2px dashed var(--accent); outline-offset: -6px; }
 
 /* --- logs ----------------------------------------------------------------------------- */
 .logs { display: flex; flex-direction: column; gap: 10px; }

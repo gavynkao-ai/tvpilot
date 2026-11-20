@@ -191,6 +191,21 @@ def test_run_failure_and_text(web: Harness) -> None:
     assert statuses == ["failed", "skipped"]
 
 
+def test_run_in_rounds(web: Harness) -> None:
+    job = web.client.post("/api/run", json={"path": "open.yaml", "repeat": 3}).json()["job"]
+    assert job["title"] == "Open TubeView x3"
+    done = web.finished()
+    assert (done["status"], done["summary"]) == ("passed", "3/3 rounds passed")
+    rounds = [e["message"] for e in web.events() if e["type"] == "log"]
+    assert rounds == ["Round 1 of 3", "Round 2 of 3", "Round 3 of 3"]
+    text = "name: Wrong\nsteps:\n  - assert_app: MusicBox\n    timeout: 0\n"
+    web.client.post("/api/run", json={"text": text, "repeat": 4, "stop_on_failure": True})
+    failed = web.finished()
+    assert failed["status"] == "failed"
+    assert failed["summary"].startswith("0/4 rounds passed, first failure in round 1")
+    assert web.client.post("/api/run", json={"path": "open.yaml", "repeat": 0}).status_code == 422
+
+
 @pytest.mark.parametrize(
     ("body", "status"),
     [({}, 400), ({"text": "steps: oops"}, 400), ({"path": "missing.yaml"}, 400)],

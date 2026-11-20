@@ -1,5 +1,6 @@
 """Issue detection: signatures, patterns, issues, the watcher, its web API, and its commands."""
 
+import io
 import json
 import sys
 import time
@@ -30,9 +31,11 @@ from tvpilot.issues import (
     signature,
     similarity,
 )
+from tvpilot.llm import ScriptedModel
 from tvpilot.logs import LogSession
 from tvpilot.video import SimulatorFrameSource
 from tvpilot.web import WebState, create_app
+from tvpilot.web.attachments import Attachments
 from tvpilot.web.issues import Issues
 
 runner = CliRunner()
@@ -351,6 +354,63 @@ def test_watcher_keeps_the_log_around_the_issue(
         assert issues.get(issue.id).log_lines > issue.log_lines
 
 
+def test_pattern_reaction_keys_are_checked(tmp_path: Path, crash_screen: Image.Image) -> None:
+    patterns = PatternStore(tmp_path / "patterns")
+    pattern = patterns.add_images("Crash", [crash_screen], keys=["play", "Back"])
+    assert pattern.keys == ("Play", "Back")
+    assert PatternStore(tmp_path / "patterns").get(pattern.id).keys == ("Play", "Back")  # on disk
+    with pytest.raises(PatternError, match="keys not allowed: PowerOff"):
+        patterns.add_images("Off", [crash_screen], keys=["PowerOff"])
+    with pytest.raises(PatternError, match="unknown remote key"):
+        patterns.update(pattern.id, keys=["Teleport"])
+    with pytest.raises(PatternError, match="at most 5 keys"):
+        patterns.update(pattern.id, keys=["Up"] * 6)
+    assert patterns.update(pattern.id, keys=[]).keys == ()
+    # A hand-edited file that names a forbidden key presses nothing.
+    file = tmp_path / "patterns" / pattern.id / "pattern.json"
+    data = json.loads(file.read_text())
+    data["keys"] = ["InputHDMI1"]
+    file.write_text(json.dumps(data))
+    assert PatternStore(tmp_path / "patterns").get(pattern.id).keys == ()
+
+
+def test_watcher_presses_a_patterns_keys_when_it_is_seen(
+    tmp_path: Path, crash_screen: Image.Image, tv: SimulatedTV
+) -> None:
+    patterns = PatternStore(tmp_path / "patterns")
+    patterns.add_images("Crash", [crash_screen], keys=["Play"])
+    pressed: list[str] = []
+    errors: list[str] = []
+    watcher = IssueWatcher(
+        SimulatorFrameSource(tv),
+        patterns,
+        IssueStore(tmp_path / "issues"),
+        press=pressed.append,
+        on_error=errors.append,
+        settings=WatchSettings(log_after=0),
+    )
+    watcher.check(crash_screen)
+    [issue] = watcher.check(crash_screen)
+    assert pressed == ["Play"]
+    assert issue.pressed == ["Play"]
+
+    def broken(key: str) -> None:
+        raise OSError("the TV did not answer")
+
+    other = IssueWatcher(
+        SimulatorFrameSource(tv),
+        patterns,
+        IssueStore(tmp_path / "issues2"),
+        press=broken,
+        on_error=errors.append,
+        settings=WatchSettings(log_after=0),
+    )
+    other.check(crash_screen)
+    [kept] = other.check(crash_screen)  # still an issue, with nothing pressed
+    assert kept.pressed == []
+    assert errors == ["could not press Play: the TV did not answer"]
+
+
 def test_watcher_reports_a_frozen_screen_once_per_still_period(
     tmp_path: Path, crash_screen: Image.Image, home_screen: Image.Image, tv: SimulatedTV
 ) -> None:
@@ -529,6 +589,7 @@ def state(tmp_path: Path, tv: SimulatedTV, roku: RokuDevice) -> Iterator[WebStat
         model_factory=lambda: None,
         issues=Issues(tmp_path / "data"),
         watch_settings=WatchSettings(interval=0.02, log_after=0),
+        attachments=Attachments(tmp_path / "data" / "attachments"),
     )
     yield state
     if state.issues is not None:
@@ -627,6 +688,70 @@ def test_web_watch_reports_a_frozen_screen(
     assert state.issues.watcher is not None
     assert state.issues.watcher.settings.frozen_after == 1800
     client.post("/api/watch/stop")
+
+
+def png_bytes(image: Image.Image) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def test_chat_attachment_becomes_a_pattern_that_presses_keys(
+    client: TestClient,
+    state: WebState,
+    tv: SimulatedTV,
+    crash_screen: Image.Image,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bad = client.post("/api/chat/attachments?filename=x.txt", content=b"hello")
+    assert bad.status_code == 400
+    uploaded = client.post(
+        "/api/chat/attachments?filename=crash.png", content=png_bytes(crash_screen)
+    ).json()
+    assert (uploaded["kind"], uploaded["name"], uploaded["frames"]) == ("image", "crash.png", 1)
+    attachment = uploaded["id"]
+    preview = client.get(f"/api/chat/attachments/{attachment}/preview.jpg")
+    assert preview.headers["content-type"] == "image/jpeg"
+    assert client.get("/api/chat/attachments/../../x/preview.jpg").status_code == 404
+
+    # The chat sees the attachment and proposes watching for it.
+    action = {"type": "pattern", "name": "Crash", "attachment": attachment, "keys": ["Play"]}
+    model = ScriptedModel([{"reply": "I will watch for it.", "action": action}])
+    state.model_factory = lambda: model
+    answer = client.post(
+        "/api/chat", json={"message": "watch this, pause it", "attachments": [attachment]}
+    ).json()
+    assert answer["action"] == {**action, "keys": ["Play"]}
+    assert len(model.calls[0].images) == 2  # the screen and the attachment
+    unknown = client.post("/api/chat", json={"message": "x", "attachments": ["deadbeef"]})
+    assert unknown.status_code == 400
+
+    # Confirming it adds the pattern and starts watching; when the crash shows, Play is pressed.
+    pressed: list[str] = []
+    monkeypatch.setattr(state.device, "press", pressed.append)
+    made = client.post(
+        "/api/patterns/from-attachment",
+        json={"attachment": attachment, "name": "Crash", "keys": ["Play"]},
+    ).json()
+    assert (made["name"], made["keys"], made["source"]) == ("Crash", ["Play"], "crash.png")
+    assert client.get("/api/watch").json()["running"] is True
+    tv.fail("decoder hang")
+    deadline = time.monotonic() + 5
+    while not client.get("/api/issues").json():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    [issue] = client.get("/api/issues").json()
+    assert issue["pressed"] == ["Play"]
+    assert pressed == ["Play"]
+    client.post("/api/watch/stop")
+    forbidden = client.post(
+        "/api/patterns/from-attachment",
+        json={"attachment": attachment, "name": "Off", "keys": ["PowerOff"], "watch": False},
+    )
+    assert forbidden.status_code == 400
+    assert (
+        client.patch(f"/api/patterns/{made['id']}", json={"keys": ["Teleport"]}).status_code == 400
+    )
 
 
 def test_watch_and_issue_lifecycle(client: TestClient, state: WebState, tv: SimulatedTV) -> None:

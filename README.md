@@ -359,6 +359,26 @@ your project. To try it on the simulator: run `tvpilot serve -d sim`, type `cras
 tab, add the crash screen with **Use current screen**, press Home, start watching, and type
 `crash` again.
 
+## Doing it all from the chat
+
+The chat is the simplest way to use TVPilot: say what you want, check the proposal, and
+confirm it. Nothing happens before you confirm. It can:
+
+- **operate the TV**: open an app, press keys, or let the agent reach a goal;
+- **write or fix a spec**, and **run it, once or in a loop** ("run picture_mode.yaml 50 times,
+  stop at the first failure");
+- **watch the log**: "report it when the log shows a kernel panic" adds a log trigger;
+- **watch for a screen**: attach an image or a video (📎, paste, or drop it on the chat) and say
+  "watch for this; when it shows, press Pause and save the log". TVPilot makes a pattern from
+  it, presses the keys the moment it appears, and saves the screen and the log, including what
+  happened after the keys. It also works with the screen showing now;
+- **watch for a frozen screen**: "report it if the screen does not change for 30 minutes";
+- save what it cannot do yet as a **feature request** (see below).
+
+Loop runs also work from the CLI: `tvpilot run spec.yaml --repeat 50 --stop-on-failure`. The
+report shows the first failed round. Keys a pattern presses: `tvpilot patterns add crash.mp4
+-n Crash --press Play`. Roku's Play key both plays and pauses.
+
 ## Growing new features
 
 The chat does what it can with the actions it has: keys, goals, specs, watching for a frozen

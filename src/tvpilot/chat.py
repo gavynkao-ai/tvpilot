@@ -33,7 +33,11 @@ MAX_GOAL_STEPS = 100
 MAX_APP_NAME = 100
 MAX_FROZEN_MINUTES = 24 * 60
 
-ActionType = Literal["launch", "goal", "press", "spec", "watch", "trigger", "pattern", "request"]
+ActionType = Literal[
+    "launch", "goal", "press", "spec", "run", "watch", "trigger", "pattern", "request"
+]
+MAX_ROUNDS = 1000
+MAX_SPECS_IN_CONTEXT = 60
 MAX_NAME = 80  # trigger and pattern names, as their stores allow
 MAX_REGEX = 300
 MAX_SUMMARY = 120
@@ -52,13 +56,19 @@ needs several keys or looking at the screen. Give "goal" and optionally "max_ste
 "press Home". Allowed keys: {", ".join(AGENT_KEYS)}.
 - "spec": a complete test spec in "spec": a new one, or the edited version of the one in the \
 editor. Also give "summary": one sentence saying what it does or what changed.
+- "run": run a test spec, once or several times in a row (a loop test). Give "repeat" (rounds, \
+default 1), optionally "stop_on_failure" (true: stop at the first failed round), and "path": a \
+saved spec's file name from the list below, or leave "path" out to run the spec in the editor.
 - "watch": keep watching the screen and report an issue, with the screenshot and the debug log, \
 when the screen has not changed for "frozen_minutes" minutes (a hang or a frozen picture). It \
 keeps running after this reply; no model is needed for it.
 - "trigger": report an issue, with the screen and the debug log, whenever a debug log line \
 matches a regular expression. Give "name" and "pattern" (a Python regular expression).
-- "pattern": remember the screen showing now as a known problem; while watching, a similar \
-screen raises an issue. Give "name". Use it only when the problem is on screen now.
+- "pattern": watch for a screen: while watching, a similar screen raises an issue with the \
+screenshot and the debug log. Give "name". The screen comes from an image or video the user \
+attached (give its id in "attachment"), or else is the screen showing now. Optionally give \
+"keys": remote keys to press the moment it appears (for example ["Play"] to pause the video; \
+Play both plays and pauses). Confirming it also starts watching.
 - "request": nothing above can do what the user asked. Give "summary" (one line: the feature \
 that would do it) and "detail" (why the actions above cannot, and what is needed). The user \
 can save it as a feature request for TVPilot to add later.
@@ -71,11 +81,14 @@ Choosing the action:
 - The user wants something else done on the TV now ("start playing", "go to Settings", in any \
 language) -> "goal", or "press" if one or two obvious keys do it. Do not answer that with a spec.
 - The user asks for a test or spec, or a change to the spec in the editor -> "spec".
+- The user wants a spec run, or run N times ("loop test 50 rounds", "跑 10 次", in any \
+language) -> "run". To repeat something there is no spec for yet, write the spec first.
 - The user wants the screen monitored over time and told when it stops changing, freezes, or \
 hangs ("report if nothing changes for 30 minutes", in any language) -> "watch".
 - The user wants to be told when the log shows something ("tell me when a kernel panic is \
 logged") -> "trigger".
-- The user wants to be told when the screen showing now appears again -> "pattern".
+- The user wants to be told, or something pressed, when a screen appears: one they attached, \
+or the one showing now -> "pattern" (with "attachment" and "keys" when they ask for them).
 - Before saying something cannot be done, check whether one of the actions above, or a spec, \
 does it. Only if none does -> "request". Never pretend: do not offer an action that does not \
 really do what was asked.
@@ -128,6 +141,7 @@ CHAT_SCHEMA: dict[str, Any] = {
                         "goal",
                         "press",
                         "spec",
+                        "run",
                         "watch",
                         "trigger",
                         "pattern",
@@ -144,6 +158,10 @@ CHAT_SCHEMA: dict[str, Any] = {
                 "name": {"type": "string"},
                 "pattern": {"type": "string"},
                 "detail": {"type": "string"},
+                "attachment": {"type": "string"},
+                "path": {"type": "string"},
+                "repeat": {"type": "integer"},
+                "stop_on_failure": {"type": "boolean"},
             },
             "required": ["type"],
         },
@@ -159,6 +177,16 @@ class RunContext:
     text: str
     # Labeled screenshots around the failure: the steps just before it, then the failing one.
     screenshots: tuple[tuple[str, bytes], ...] = ()
+
+
+@dataclass(frozen=True)
+class ChatAttachment:
+    """An image or video the user attached to a message, as the model sees it."""
+
+    id: str
+    kind: Literal["image", "video"]
+    name: str
+    frames: tuple[bytes, ...]  # JPEG images; a few distinct frames of a video
 
 
 @dataclass(frozen=True)
@@ -230,6 +258,8 @@ class ChatSession:
         spec_text: str | None = None,
         last_run: RunContext | None = None,
         device: str = "",
+        attachments: Sequence[ChatAttachment] = (),
+        specs: Sequence[str] = (),
     ) -> ChatReply:
         """Answer ``message``. Raises ChatBusyError, or LLMError if the model fails."""
         if not self._lock.acquire(blocking=False):
@@ -242,6 +272,9 @@ class ChatSession:
                 context.append(f"Image {len(images)} is the TV screen right now.")
             else:
                 context.append("No screenshot is available.")
+            if specs:
+                shown = ", ".join(specs[:MAX_SPECS_IN_CONTEXT])
+                context.append(f"Saved specs (for a run action's path): {shown}.")
             if spec_text and spec_text.strip():
                 context.append(f"Spec open in the editor:\n```yaml\n{spec_text.strip()}\n```")
             else:
@@ -251,6 +284,18 @@ class ChatSession:
                 for label, image in last_run.screenshots:
                     images.append(image)
                     context.append(f"Image {len(images)} is {label}.")
+            for attachment in attachments:
+                first = len(images) + 1
+                images.extend(attachment.frames)
+                where = (
+                    f"image {first}"
+                    if len(attachment.frames) == 1
+                    else (f"images {first}-{len(images)} (frames picked from it)")
+                )
+                context.append(
+                    f'The user attached the {attachment.kind} "{attachment.name}" '
+                    f"(attachment id {attachment.id}): {where}."
+                )
             history = [
                 f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['text']}"
                 for m in self.messages[-MAX_MESSAGES:]
@@ -258,8 +303,18 @@ class ChatSession:
             if history:
                 context.append("Conversation so far:\n" + "\n".join(history))
             prompt = "\n\n".join([*context, f"User: {message}"])
-            reply = _ask(model, prompt, images)
-            self.messages.append({"role": "user", "text": message})
+            reply = _ask(
+                model,
+                prompt,
+                images,
+                tuple(a.id for a in attachments),
+                specs=tuple(specs),
+                has_editor_spec=bool(spec_text and spec_text.strip()),
+            )
+            user: dict[str, Any] = {"role": "user", "text": message}
+            if attachments:
+                user["attachments"] = [a.id for a in attachments]
+            self.messages.append(user)
             self.messages.append({"role": "assistant", "text": reply.text, "action": reply.action})
             del self.messages[: max(0, len(self.messages) - MAX_MESSAGES)]
             return reply
@@ -270,7 +325,15 @@ class ChatSession:
 ATTEMPTS = 2  # one try, then one more with the reason the first was rejected
 
 
-def _ask(model: VisionModel, prompt: str, images: Sequence[bytes]) -> ChatReply:
+def _ask(
+    model: VisionModel,
+    prompt: str,
+    images: Sequence[bytes],
+    attachments: Sequence[str] = (),
+    *,
+    specs: Sequence[str] = (),
+    has_editor_spec: bool = False,
+) -> ChatReply:
     usage = Usage()
     feedback = error = text = ""
     for attempt in range(ATTEMPTS):
@@ -288,7 +351,13 @@ def _ask(model: VisionModel, prompt: str, images: Sequence[bytes]) -> ChatReply:
             if data.get("action") is None and attempt < ATTEMPTS - 1:
                 raise ValueError('the reply needs an "action" object')
             # Try the action first, then a JSON block the model may have left in its prose.
-            action = _validate_action(data.get("action"), reply=data["reply"])
+            action = _validate_action(
+                data.get("action"),
+                reply=data["reply"],
+                attachments=attachments,
+                specs=specs,
+                has_editor_spec=has_editor_spec,
+            )
         except (ValueError, SpecError) as e:
             error = str(e)
             feedback = (
@@ -304,7 +373,14 @@ def _ask(model: VisionModel, prompt: str, images: Sequence[bytes]) -> ChatReply:
     raise LLMError(f"the model did not give a usable reply: {error}")
 
 
-def _validate_action(raw: Any, *, reply: str = "") -> dict[str, Any] | None:
+def _validate_action(
+    raw: Any,
+    *,
+    reply: str = "",
+    attachments: Sequence[str] = (),
+    specs: Sequence[str] = (),
+    has_editor_spec: bool = False,
+) -> dict[str, Any] | None:
     """Check a proposed action and put it in a canonical form. Raises ValueError or SpecError."""
     if raw is None or raw == {} or (isinstance(raw, dict) and raw.get("type") == "none"):
         return None
@@ -316,6 +392,10 @@ def _validate_action(raw: Any, *, reply: str = "") -> dict[str, Any] | None:
         spec = _spec_from_action(raw, reply)
         summary = str(raw.get("summary") or "").strip() or spec.name
         return {"type": "spec", "summary": summary, "name": spec.name, "yaml": dump_spec(spec)}
+    if kind == "pattern":
+        return _pattern(raw, attachments)
+    if kind == "run":
+        return _run(raw, specs, has_editor_spec)
     check = _CHECKS.get(kind) if isinstance(kind, str) else None
     if check is None:
         raise ValueError(f"unknown action type {kind!r}")
@@ -349,6 +429,30 @@ def _press(raw: dict[str, Any]) -> dict[str, Any]:
     return {"type": "press", "keys": keys}
 
 
+def _run(raw: dict[str, Any], specs: Sequence[str], has_editor_spec: bool) -> dict[str, Any]:
+    """Run a saved spec (one from the list) or the editor's, ``repeat`` rounds."""
+    repeat = raw.get("repeat", 1)
+    if isinstance(repeat, str):
+        repeat = _number(repeat.replace("次", "").replace("回", "").replace("rounds", ""))
+    if isinstance(repeat, float) and repeat.is_integer():
+        repeat = int(repeat)
+    if isinstance(repeat, bool) or not isinstance(repeat, int) or not 1 <= repeat <= MAX_ROUNDS:
+        raise ValueError(f"a run action needs repeat from 1 to {MAX_ROUNDS}")
+    path = raw.get("path") or None
+    if path is not None and path not in specs:
+        raise ValueError(f"there is no saved spec {path!r}; use one from the list, or the editor")
+    if path is None and not has_editor_spec:
+        raise ValueError("the editor is empty: give a saved spec's path, or write a spec first")
+    action: dict[str, Any] = {
+        "type": "run",
+        "repeat": repeat,
+        "stop_on_failure": raw.get("stop_on_failure") is True,
+    }
+    if path is not None:
+        action["path"] = path
+    return action
+
+
 def _watch(raw: dict[str, Any]) -> dict[str, Any]:
     return {"type": "watch", "frozen_minutes": _frozen_minutes(raw.get("frozen_minutes"))}
 
@@ -365,8 +469,27 @@ def _trigger(raw: dict[str, Any]) -> dict[str, Any]:
     return {"type": "trigger", "name": name, "pattern": pattern}
 
 
-def _pattern(raw: dict[str, Any]) -> dict[str, Any]:
-    return {"type": "pattern", "name": _text(raw, "name", MAX_NAME, "a pattern action")}
+def _pattern(raw: dict[str, Any], attachments: Sequence[str]) -> dict[str, Any]:
+    """A pattern from an attachment of this message (or the screen now), with keys to press."""
+    name = _text(raw, "name", MAX_NAME, "a pattern action")
+    attachment = raw.get("attachment") or None
+    if attachment is None and len(attachments) == 1:
+        attachment = attachments[0]  # the one the user attached; small models leave the id out
+    if attachment is not None and attachment not in attachments:
+        raise ValueError(f"attachment {attachment!r} is not one the user attached")
+    keys = raw.get("keys") or []
+    if isinstance(keys, str):
+        keys = [keys]
+    if not isinstance(keys, list) or len(keys) > MAX_KEYS_PER_TURN:
+        raise ValueError(f"a pattern's keys are a list of at most {MAX_KEYS_PER_TURN} keys")
+    keys = [normalize_key(str(key)) for key in keys]
+    not_allowed = [key for key in keys if key not in AGENT_KEYS]
+    if not_allowed:
+        raise ValueError(f"keys not allowed: {', '.join(not_allowed)}")
+    action: dict[str, Any] = {"type": "pattern", "name": name, "keys": keys}
+    if attachment is not None:
+        action["attachment"] = attachment
+    return action
 
 
 def _request(raw: dict[str, Any]) -> dict[str, Any]:
@@ -382,7 +505,6 @@ _CHECKS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "press": _press,
     "watch": _watch,
     "trigger": _trigger,
-    "pattern": _pattern,
     "request": _request,
 }
 
