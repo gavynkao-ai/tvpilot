@@ -10,7 +10,7 @@ confirms.
 import json
 import re
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -33,7 +33,11 @@ MAX_GOAL_STEPS = 100
 MAX_APP_NAME = 100
 MAX_FROZEN_MINUTES = 24 * 60
 
-ActionType = Literal["launch", "goal", "press", "spec", "watch"]
+ActionType = Literal["launch", "goal", "press", "spec", "watch", "trigger", "pattern", "request"]
+MAX_NAME = 80  # trigger and pattern names, as their stores allow
+MAX_REGEX = 300
+MAX_SUMMARY = 120
+MAX_DETAIL = 2000
 
 SYSTEM = f"""\
 You are the assistant in TVPilot, a tool for testing TV user interfaces. You chat with a QA \
@@ -51,6 +55,13 @@ editor. Also give "summary": one sentence saying what it does or what changed.
 - "watch": keep watching the screen and report an issue, with the screenshot and the debug log, \
 when the screen has not changed for "frozen_minutes" minutes (a hang or a frozen picture). It \
 keeps running after this reply; no model is needed for it.
+- "trigger": report an issue, with the screen and the debug log, whenever a debug log line \
+matches a regular expression. Give "name" and "pattern" (a Python regular expression).
+- "pattern": remember the screen showing now as a known problem; while watching, a similar \
+screen raises an issue. Give "name". Use it only when the problem is on screen now.
+- "request": nothing above can do what the user asked. Give "summary" (one line: the feature \
+that would do it) and "detail" (why the actions above cannot, and what is needed). The user \
+can save it as a feature request for TVPilot to add later.
 - "none": you are only answering.
 
 {STEP_FORMS}
@@ -62,6 +73,12 @@ language) -> "goal", or "press" if one or two obvious keys do it. Do not answer 
 - The user asks for a test or spec, or a change to the spec in the editor -> "spec".
 - The user wants the screen monitored over time and told when it stops changing, freezes, or \
 hangs ("report if nothing changes for 30 minutes", in any language) -> "watch".
+- The user wants to be told when the log shows something ("tell me when a kernel panic is \
+logged") -> "trigger".
+- The user wants to be told when the screen showing now appears again -> "pattern".
+- Before saying something cannot be done, check whether one of the actions above, or a spec, \
+does it. Only if none does -> "request". Never pretend: do not offer an action that does not \
+really do what was asked.
 - A question -> "none".
 
 Writing specs:
@@ -105,7 +122,17 @@ CHAT_SCHEMA: dict[str, Any] = {
             "properties": {
                 "type": {
                     "type": "string",
-                    "enum": ["none", "launch", "goal", "press", "spec", "watch"],
+                    "enum": [
+                        "none",
+                        "launch",
+                        "goal",
+                        "press",
+                        "spec",
+                        "watch",
+                        "trigger",
+                        "pattern",
+                        "request",
+                    ],
                 },
                 "app": {"type": "string"},
                 "goal": {"type": "string"},
@@ -114,6 +141,9 @@ CHAT_SCHEMA: dict[str, Any] = {
                 "summary": {"type": "string"},
                 "spec": SPEC_SCHEMA,
                 "frozen_minutes": {"type": "number"},
+                "name": {"type": "string"},
+                "pattern": {"type": "string"},
+                "detail": {"type": "string"},
             },
             "required": ["type"],
         },
@@ -282,34 +312,79 @@ def _validate_action(raw: Any, *, reply: str = "") -> dict[str, Any] | None:
         raise ValueError("action must be an object")
     raw = _expand_shorthand(raw)
     kind = raw.get("type")
-    if kind == "launch":
-        app = str(raw.get("app") or "").strip()
-        if not app or len(app) > MAX_APP_NAME:
-            raise ValueError("a launch action needs the app's name or ID")
-        return {"type": "launch", "app": app}  # the device resolves it when confirmed
-    if kind == "goal":
-        goal = str(raw.get("goal") or "").strip()
-        if not goal:
-            raise ValueError("a goal action needs a goal")
-        max_steps = raw.get("max_steps") or DEFAULT_GOAL_STEPS
-        if not isinstance(max_steps, int) or not 1 <= max_steps <= MAX_GOAL_STEPS:
-            raise ValueError(f"max_steps must be between 1 and {MAX_GOAL_STEPS}")
-        return {"type": "goal", "goal": goal, "max_steps": max_steps}
-    if kind == "press":
-        keys = [normalize_key(str(key)) for key in raw.get("keys") or []]
-        if not 1 <= len(keys) <= MAX_KEYS_PER_TURN:
-            raise ValueError(f"a press action needs 1 to {MAX_KEYS_PER_TURN} keys")
-        not_allowed = [key for key in keys if key not in AGENT_KEYS]
-        if not_allowed:
-            raise ValueError(f"keys not allowed: {', '.join(not_allowed)}")
-        return {"type": "press", "keys": keys}
-    if kind == "watch":
-        return {"type": "watch", "frozen_minutes": _frozen_minutes(raw.get("frozen_minutes"))}
     if kind == "spec":
         spec = _spec_from_action(raw, reply)
         summary = str(raw.get("summary") or "").strip() or spec.name
         return {"type": "spec", "summary": summary, "name": spec.name, "yaml": dump_spec(spec)}
-    raise ValueError(f"unknown action type {kind!r}")
+    check = _CHECKS.get(kind) if isinstance(kind, str) else None
+    if check is None:
+        raise ValueError(f"unknown action type {kind!r}")
+    return check(raw)
+
+
+def _launch(raw: dict[str, Any]) -> dict[str, Any]:
+    app = str(raw.get("app") or "").strip()
+    if not app or len(app) > MAX_APP_NAME:
+        raise ValueError("a launch action needs the app's name or ID")
+    return {"type": "launch", "app": app}  # the device resolves it when confirmed
+
+
+def _goal(raw: dict[str, Any]) -> dict[str, Any]:
+    goal = str(raw.get("goal") or "").strip()
+    if not goal:
+        raise ValueError("a goal action needs a goal")
+    max_steps = raw.get("max_steps") or DEFAULT_GOAL_STEPS
+    if not isinstance(max_steps, int) or not 1 <= max_steps <= MAX_GOAL_STEPS:
+        raise ValueError(f"max_steps must be between 1 and {MAX_GOAL_STEPS}")
+    return {"type": "goal", "goal": goal, "max_steps": max_steps}
+
+
+def _press(raw: dict[str, Any]) -> dict[str, Any]:
+    keys = [normalize_key(str(key)) for key in raw.get("keys") or []]
+    if not 1 <= len(keys) <= MAX_KEYS_PER_TURN:
+        raise ValueError(f"a press action needs 1 to {MAX_KEYS_PER_TURN} keys")
+    not_allowed = [key for key in keys if key not in AGENT_KEYS]
+    if not_allowed:
+        raise ValueError(f"keys not allowed: {', '.join(not_allowed)}")
+    return {"type": "press", "keys": keys}
+
+
+def _watch(raw: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "watch", "frozen_minutes": _frozen_minutes(raw.get("frozen_minutes"))}
+
+
+def _trigger(raw: dict[str, Any]) -> dict[str, Any]:
+    pattern = raw.get("pattern")
+    if not isinstance(pattern, str) or not 0 < len(pattern) <= MAX_REGEX:
+        raise ValueError(f"a trigger action needs 'pattern': 1 to {MAX_REGEX} characters")
+    try:
+        re.compile(pattern)
+    except re.error as e:
+        raise ValueError(f"the trigger's pattern is not a valid regular expression: {e}") from e
+    name = _text(raw, "name", MAX_NAME, "a trigger action")
+    return {"type": "trigger", "name": name, "pattern": pattern}
+
+
+def _pattern(raw: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "pattern", "name": _text(raw, "name", MAX_NAME, "a pattern action")}
+
+
+def _request(raw: dict[str, Any]) -> dict[str, Any]:
+    detail = raw.get("detail")
+    detail = detail.strip()[:MAX_DETAIL] if isinstance(detail, str) else ""
+    summary = _text(raw, "summary", MAX_SUMMARY, "a request action")
+    return {"type": "request", "summary": summary, "detail": detail}
+
+
+_CHECKS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+    "launch": _launch,
+    "goal": _goal,
+    "press": _press,
+    "watch": _watch,
+    "trigger": _trigger,
+    "pattern": _pattern,
+    "request": _request,
+}
 
 
 # Where a shorthand action's value goes: {"launch": "Tubi"} means {"type": "launch", "app": ...}.
@@ -320,6 +395,14 @@ _SHORTHAND_FIELDS = {
     "spec": "spec",
     "watch": "frozen_minutes",
 }
+
+
+def _text(raw: dict[str, Any], key: str, limit: int, what: str) -> str:
+    value = raw.get(key)
+    text = " ".join(value.split()) if isinstance(value, str) else ""
+    if not text or len(text) > limit:
+        raise ValueError(f"{what} needs {key!r}: 1 to {limit} characters")
+    return text
 
 
 def _frozen_minutes(value: Any) -> float:

@@ -394,6 +394,9 @@ function handle(event) {
     case "watch":
       loadWatch().catch(() => {});
       break;
+    case "request":
+      loadRequests().catch(() => {});
+      break;
     case "connection":
       showConnection(event.connection);
       break;
@@ -490,6 +493,26 @@ function actionCard(action) {
       await post("/api/watch/start");
       await loadWatch();
     });
+  } else if (action.type === "trigger") {
+    card.append(el("div", { class: "what", text: t("Report an issue when a log line matches /{pattern}/ ({name})", { pattern: action.pattern, name: action.name }) }));
+    confirm(t("Add log trigger"), async () => {
+      await post("/api/log-triggers", { name: action.name, pattern: action.pattern });
+      await loadIssuesTab();
+    });
+  } else if (action.type === "pattern") {
+    card.append(el("div", { class: "what", text: t("Remember this screen as a problem: {name}", { name: action.name }) }));
+    confirm(t("Add pattern"), async () => {
+      await post("/api/patterns/from-screen", { name: action.name });
+      await loadIssuesTab();
+    });
+  } else if (action.type === "request") {
+    card.append(el("div", { class: "what", text: t("TVPilot cannot do this yet: {summary}", { summary: action.summary }) }));
+    if (action.detail) card.append(el("p", { class: "muted small", text: action.detail }));
+    confirm(t("Save as a feature request"), async () => {
+      await post("/api/requests", { summary: action.summary, detail: action.detail, asked: chatAsked });
+      await loadRequests();
+      selectTab($("#tab-requests"));
+    });
   } else if (action.type === "spec") {
     const current = $("#spec-text").value;
     card.append(el("div", { class: "what", text: action.summary }));
@@ -515,9 +538,12 @@ function addMessage(role, text, action = null) {
   return item;
 }
 
+let chatAsked = ""; // the user's last message: kept on a feature request saved from its answer
+
 async function sendChat(message) {
   const text = message.trim();
   if (!text) return;
+  chatAsked = text;
   addMessage("user", text);
   const typing = addMessage("assistant typing", "");
   $("#chat-send").disabled = true;
@@ -2178,6 +2204,186 @@ function setUpConnection() {
   });
 }
 
+// --- feature requests --------------------------------------------------------------------------
+
+const growth = { available: true, requests: [], agents: [], busy: false, canChange: false, poll: null, implementing: null };
+
+async function loadRequests() {
+  const data = await api("/api/requests");
+  growth.requests = data.requests;
+  growth.agents = data.agents;
+  growth.busy = data.busy;
+  growth.canChange = data.can_change;
+  renderRequests();
+  const working = growth.requests.some((r) => r.status === "working");
+  if (working && !growth.poll) growth.poll = setInterval(() => loadRequests().catch(() => {}), 3000);
+  if (!working && growth.poll) {
+    clearInterval(growth.poll);
+    growth.poll = null;
+  }
+}
+
+async function loadRequestsTab() {
+  try {
+    await loadRequests();
+  } catch {
+    growth.available = false;
+    $("#tab-requests").hidden = true; // feature requests are off on this server
+  }
+}
+
+/** A git diff, colored line by line. */
+function gitDiffBlock(text) {
+  const pre = el("pre", { class: "diff" });
+  for (const line of text.split("\n")) {
+    const kind = line.startsWith("+") && !line.startsWith("+++") ? "add" : line.startsWith("-") && !line.startsWith("---") ? "del" : "same";
+    pre.append(el("span", { class: kind, text: `${line}\n` }));
+  }
+  return pre;
+}
+
+function requestButton(text, run, className = "btn small") {
+  const button = el("button", { class: className, type: "button", text });
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      await run();
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
+const REQUEST_STATUS = { open: "open", working: "working…", ready: "ready to merge", failed: "failed", merged: "merged", closed: "closed" };
+
+function renderRequests() {
+  const list = $("#request-list");
+  list.replaceChildren();
+  const open = growth.requests.filter((r) => ["open", "working", "ready", "failed"].includes(r.status)).length;
+  $("#tab-requests").textContent = open ? t("Requests ({count})", { count: open }) : t("Requests");
+  if (!growth.requests.length) {
+    list.append(el("li", { class: "muted", text: t("No requests yet. When the chat cannot do something, it offers to save it here.") }));
+    return;
+  }
+  for (const request of [...growth.requests].reverse()) {
+    const item = el("li", { class: "request" });
+    item.append(
+      el(
+        "div",
+        { class: "issue-head" },
+        el("span", { class: "name", text: `#${request.number} ${request.summary}` }),
+        el("span", { class: `status-chip ${request.status}`, text: t(REQUEST_STATUS[request.status]) }),
+      ),
+    );
+    if (request.detail) item.append(el("p", { class: "detail muted", text: request.detail }));
+    if (request.asked) item.append(el("p", { class: "asked muted", text: t("You asked: {text}", { text: request.asked }) }));
+    if (request.files.length) item.append(el("p", { class: "detail muted", text: t("Changes: {files}", { files: request.files.join(", ") }) }));
+    if (request.status === "merged") item.append(el("p", { class: "detail", text: t("Merged into TVPilot. Restart TVPilot to use it.") }));
+    const buttons = el("div", { class: "buttons" });
+    const remove = () =>
+      requestButton(t("Delete"), async () => {
+        if (!window.confirm(t("Delete request #{number}?", { number: request.number }))) return;
+        await api(`/api/requests/${request.id}`, { method: "DELETE" });
+        await loadRequests();
+      }, "btn small danger");
+    const setStatus = (status, label) =>
+      requestButton(label, async () => {
+        await api(`/api/requests/${request.id}`, { method: "PATCH", body: JSON.stringify({ status }) });
+        await loadRequests();
+      });
+    if (["open", "failed"].includes(request.status) && growth.canChange) {
+      buttons.append(requestButton(t("Implement with AI"), async () => openImplement(request), "btn small primary"));
+    }
+    if (request.status === "ready") {
+      const diffHolder = el("div");
+      buttons.append(
+        requestButton(t("Show change"), async () => {
+          if (diffHolder.firstChild) return diffHolder.replaceChildren();
+          const response = await fetch(`/api/requests/${request.id}/diff`);
+          diffHolder.replaceChildren(gitDiffBlock(await response.text()));
+        }),
+        requestButton(t("Merge"), async () => {
+          if (!window.confirm(t("Merge this change into TVPilot? Restart TVPilot afterwards to use it."))) return;
+          await post(`/api/requests/${request.id}/merge`);
+          await loadRequests();
+        }, "btn small primary"),
+      );
+      item.append(diffHolder);
+    }
+    if (["ready", "failed"].includes(request.status) && request.branch) {
+      buttons.append(
+        requestButton(t("Discard change"), async () => {
+          await post(`/api/requests/${request.id}/discard`);
+          await loadRequests();
+        }, "btn small danger"),
+      );
+    }
+    if (request.status === "open") buttons.append(setStatus("closed", t("Close")));
+    if (request.status === "closed") buttons.append(setStatus("open", t("Reopen")));
+    if (request.status !== "working") buttons.append(remove());
+    item.append(buttons);
+    if (request.log) {
+      const details = el("details", {}, el("summary", { text: t("Coding agent log") }), el("pre", { text: request.log }));
+      if (request.status === "working") details.open = true;
+      item.append(details);
+    }
+    list.append(item);
+  }
+}
+
+function openImplement(request) {
+  growth.implementing = request;
+  $("#implement-what").textContent = `#${request.number} ${request.summary}`;
+  const select = $("#implement-agent");
+  select.replaceChildren(...growth.agents.map((agent) => el("option", { value: agent.id, text: agent.label })));
+  const none = !growth.agents.length;
+  $("#implement-none").hidden = !none;
+  $("#implement-start").disabled = none;
+  const hint = () => {
+    const agent = growth.agents.find((a) => a.id === select.value);
+    $("#implement-key").placeholder = agent ? t("e.g. {example}", { example: agent.key_hint }) : "";
+  };
+  select.onchange = hint;
+  hint();
+  $("#implement-key").value = "";
+  $("#implement-dialog").showModal();
+  $("#implement-key").focus();
+}
+
+function setUpRequests() {
+  $("#request-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const summary = $("#request-summary").value.trim();
+    if (!summary) return;
+    try {
+      await post("/api/requests", { summary });
+      $("#request-summary").value = "";
+      await loadRequests();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  $("#implement-close").addEventListener("click", () => $("#implement-dialog").close());
+  $("#implement-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const request = growth.implementing;
+    const key = $("#implement-key").value.trim();
+    if (!request) return;
+    if (!key) return toast(t("Enter the API key first."));
+    try {
+      await post(`/api/requests/${request.id}/implement`, { agent: $("#implement-agent").value, api_key: key });
+      $("#implement-key").value = "";
+      $("#implement-dialog").close();
+      await loadRequests();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+}
+
 // --- start -----------------------------------------------------------------------------------
 
 let selectTab;
@@ -2194,6 +2400,7 @@ function applyLanguage(lang) {
   $("#log-pause").textContent = logs.paused ? t("Resume") : t("Pause");
   render();
   renderLogSessions();
+  if (growth.available) renderRequests();
   if (watch.available) {
     renderWatch();
     renderPatterns();
@@ -2215,6 +2422,7 @@ async function main() {
   setUpLogs();
   setUpModelSettings();
   setUpIssues();
+  setUpRequests();
   setUpConnection();
   setUpSavedCommands();
   setUpSerialPanel();
@@ -2230,6 +2438,7 @@ async function main() {
     await loadSavedCommands();
     await loadModelSettings();
     await loadIssuesTab();
+    await loadRequestsTab();
   } catch (error) {
     toast(t("Cannot reach TVPilot: {message}", { message: error.message }));
   }

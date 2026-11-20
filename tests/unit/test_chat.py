@@ -126,6 +126,48 @@ def test_watch_action_needs_sensible_minutes(minutes: Any) -> None:
     assert "frozen_minutes from 1 to 1440" in answer.text
 
 
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [
+        (
+            {"type": "trigger", "name": " Kernel  panic ", "pattern": r"Kernel panic|Oops:"},
+            {"type": "trigger", "name": "Kernel panic", "pattern": r"Kernel panic|Oops:"},
+        ),
+        ({"type": "pattern", "name": "Black screen"}, {"type": "pattern", "name": "Black screen"}),
+        (
+            {"type": "request", "summary": "Record the screen", "detail": "No recorder for video."},
+            {"type": "request", "summary": "Record the screen", "detail": "No recorder for video."},
+        ),
+        (
+            {"type": "request", "summary": "Count launches"},
+            {"type": "request", "summary": "Count launches", "detail": ""},
+        ),
+    ],
+)
+def test_setup_and_request_actions(action: dict[str, Any], expected: dict[str, Any]) -> None:
+    answer = ChatSession().ask(ScriptedModel([{"reply": "OK.", "action": action}]), "do it")
+    assert answer.action == expected
+
+
+@pytest.mark.parametrize(
+    ("action", "error"),
+    [
+        (
+            {"type": "trigger", "name": "x", "pattern": "(unclosed"},
+            "not a valid regular expression",
+        ),
+        ({"type": "trigger", "name": "x"}, "'pattern': 1 to 300"),
+        ({"type": "trigger", "pattern": "x"}, "'name': 1 to 80"),
+        ({"type": "pattern", "name": "x" * 81}, "'name': 1 to 80"),
+        ({"type": "request", "detail": "why"}, "'summary': 1 to 120"),
+    ],
+)
+def test_setup_actions_are_validated(action: dict[str, Any], error: str) -> None:
+    answer = ChatSession().ask(ScriptedModel([{"reply": "OK.", "action": action}] * 2), "do it")
+    assert answer.action is None
+    assert error in answer.text
+
+
 def test_shorthand_actions_are_still_validated() -> None:
     model = ScriptedModel([{"reply": "Off.", "action": {"press": "PowerOff"}}] * 2)
     answer = ChatSession().ask(model, "turn it off")

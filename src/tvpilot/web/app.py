@@ -60,6 +60,7 @@ from tvpilot.spec.runner import SETTLE_QUIET, SIM_SETTLE_QUIET
 from tvpilot.video.frames import FrameError, FrameSource, encode_jpeg
 from tvpilot.video.shared import LatestFrame
 from tvpilot.web.connection import Connection, add_connection_routes
+from tvpilot.web.growth import Growth, add_growth_routes
 from tvpilot.web.issues import Issues, add_issue_routes
 from tvpilot.web.jobs import Event, Job, JobBody, JobBusyError, JobManager
 from tvpilot.web.logs import LogRegistry, add_log_routes
@@ -107,6 +108,7 @@ class WebState:
     build_model: Callable[[ModelSettings], ManagedModel] = build_model
     list_models: Callable[[ModelSettings], list[str]] = fetch_models
     issues: Issues | None = None  # patterns, issues, and the watcher (``--data-dir``)
+    growth: Growth | None = None  # feature requests and the coding agent
     watch_settings: WatchSettings | None = None
     closing: threading.Event = field(default_factory=threading.Event)  # the server is stopping
     connection: Connection = field(default_factory=Connection)  # switching the TV and screen
@@ -226,6 +228,7 @@ def create_app(state: WebState) -> FastAPI:
     add_settings_routes(app, state)
     add_connection_routes(app, state)
     add_issue_routes(app, state)
+    add_growth_routes(app, state)
     return app
 
 

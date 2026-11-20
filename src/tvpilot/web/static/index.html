@@ -113,6 +113,7 @@
           <button role="tab" id="tab-record" aria-controls="panel-record" aria-selected="false">Record</button>
           <button role="tab" id="tab-logs" aria-controls="panel-logs" aria-selected="false">Logs</button>
           <button role="tab" id="tab-issues" aria-controls="panel-issues" aria-selected="false">Issues</button>
+          <button role="tab" id="tab-requests" aria-controls="panel-requests" aria-selected="false">Requests</button>
         </div>
 
         <div class="tabpanel chat" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat">
@@ -345,6 +346,20 @@
           </form>
         </div>
 
+        <div class="tabpanel requests" id="panel-requests" role="tabpanel" aria-labelledby="tab-requests" hidden>
+          <p class="muted small">
+            What you asked the chat for that TVPilot cannot do yet. Save one from the chat, or add
+            it here. A coding agent can then add it: it works on a separate copy, its change must
+            pass every check, and nothing changes until you merge it.
+          </p>
+          <form id="request-form" class="request-form">
+            <label for="request-summary" class="sr-only">New request</label>
+            <input id="request-summary" type="text" maxlength="120" placeholder="What should TVPilot be able to do?" autocomplete="off" />
+            <button class="btn" type="submit">Add</button>
+          </form>
+          <ul id="request-list" class="request-list"></ul>
+        </div>
+
         <div class="tabpanel issues" id="panel-issues" role="tabpanel" aria-labelledby="tab-issues" hidden>
           <div class="watch-bar">
             <span id="watch-state" class="pill">Not watching</span>
@@ -449,6 +464,32 @@
           <span class="spacer"></span>
           <button id="model-close" class="btn" type="button">Close</button>
           <button id="model-save" class="btn primary" type="submit">Save</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="implement-dialog" class="dialog" aria-labelledby="implement-title">
+      <form id="implement-form" method="dialog">
+        <h2 id="implement-title">Implement with AI</h2>
+        <p id="implement-what" class="model-current"></p>
+        <div class="field-grid">
+          <label for="implement-agent">Coding agent</label>
+          <select id="implement-agent"></select>
+          <label for="implement-key">API key</label>
+          <input id="implement-key" type="password" autocomplete="off" spellcheck="false" />
+        </div>
+        <p class="muted small">
+          Enter the API key of a model that is good at writing code. It goes only to the coding
+          agent for this run and is never saved. The agent works on its own git branch; TVPilot
+          then runs ruff, mypy, and every test, and you read the change before anything is merged.
+        </p>
+        <p id="implement-none" class="model-result error" hidden>
+          No coding agent is installed: install Claude Code (claude) or Codex (codex) on this computer.
+        </p>
+        <div class="actions">
+          <span class="spacer"></span>
+          <button id="implement-close" class="btn" type="button">Cancel</button>
+          <button id="implement-start" class="btn primary" type="submit">Start</button>
         </div>
       </form>
     </dialog>

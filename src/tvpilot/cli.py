@@ -1,6 +1,7 @@
 """Command-line entry point: ``tvpilot``."""
 
 import difflib
+import os
 import re
 import secrets
 import tempfile
@@ -11,7 +12,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated, TypeVar
 
 import typer
 from dotenv import find_dotenv, load_dotenv
@@ -87,6 +88,12 @@ EXIT_FAILED = 1
 EXIT_USAGE = 2
 TURN_PREVIEW_CHARS = 90
 LOG_CONNECT_WAIT = 6.0  # seconds to wait for log sources before a run starts
+
+
+if TYPE_CHECKING:
+    from tvpilot.web.growth import Growth
+
+T = TypeVar("T")
 
 app = typer.Typer(
     name="tvpilot",
@@ -623,6 +630,7 @@ def _serve(
     from tvpilot.video.shared import LatestFrame  # noqa: PLC0415
     from tvpilot.web import WebState, run_server  # noqa: PLC0415
     from tvpilot.web.connection import Connection  # noqa: PLC0415
+    from tvpilot.web.growth import Growth  # noqa: PLC0415
     from tvpilot.web.issues import Issues, start_watching  # noqa: PLC0415
     from tvpilot.web.logs import log_file_for  # noqa: PLC0415
 
@@ -650,6 +658,7 @@ def _serve(
                 log_dir=log_dir.resolve() if log_dir else None,
                 simulator=session.tv,
                 issues=Issues(data_dir or default_data_dir()),
+                growth=Growth(data_dir or default_data_dir()),
                 commands=CommandStore((data_dir or default_data_dir()) / COMMANDS_FILE),
                 connection=Connection(
                     simulator=session.tv,
@@ -943,6 +952,108 @@ def patterns_remove(
     except PatternError as e:
         raise _fail(str(e)) from e
     typer.echo(f"Removed {pattern_id}")
+
+
+requests_app = typer.Typer(
+    help="Feature requests: what TVPilot cannot do yet, and a coding agent to add it.",
+    no_args_is_help=True,
+)
+app.add_typer(requests_app, name="requests")
+
+
+def _growth(data_dir: Path | None) -> "Growth":
+    from tvpilot.web.growth import Growth  # noqa: PLC0415
+
+    return Growth(data_dir or default_data_dir())
+
+
+def _request_call(action: Callable[[], T]) -> T:
+    from tvpilot.growth import RequestError  # noqa: PLC0415
+
+    try:
+        return action()
+    except RequestError as e:
+        raise _fail(str(e), EXIT_USAGE) from e
+
+
+@requests_app.command("list")
+def requests_list(data_dir: DataDirOption = None) -> None:
+    """List the feature requests."""
+    found = _request_call(_growth(data_dir).store.all)
+    if not found:
+        typer.echo("No requests yet: the web chat offers to save what it cannot do.")
+    for request in found:
+        typer.echo(f"{request.id}  [{request.status}]  {request.summary}")
+
+
+@requests_app.command("add")
+def requests_add(
+    summary: Annotated[str, typer.Argument(help="What TVPilot should be able to do.")],
+    detail: Annotated[str, typer.Option(help="Why it cannot today, and what is needed.")] = "",
+    data_dir: DataDirOption = None,
+) -> None:
+    """Add a feature request."""
+    request = _request_call(lambda: _growth(data_dir).store.add(summary, detail))
+    typer.echo(f"Added request {request.id}.")
+
+
+@requests_app.command("remove")
+def requests_remove(request_id: str, data_dir: DataDirOption = None) -> None:
+    """Delete a feature request."""
+    _request_call(lambda: _growth(data_dir).store.remove(request_id))
+    typer.echo(f"Removed request {request_id}.")
+
+
+@requests_app.command("implement")
+def requests_implement(
+    request_id: str,
+    agent: Annotated[str, typer.Option(help="Coding agent: claude or codex.")] = "claude",
+    data_dir: DataDirOption = None,
+) -> None:
+    """Have a coding agent add a request on its own git branch, then run the checks.
+
+    The API key comes from the agent's environment variable (ANTHROPIC_API_KEY for claude,
+    OPENAI_API_KEY for codex), or is asked for without echoing it."""
+    from tvpilot.growth import AGENTS  # noqa: PLC0415
+
+    known = next((a for a in AGENTS if a.id == agent), None)
+    if known is None:
+        raise _fail(f"unknown agent {agent!r}: use claude or codex", EXIT_USAGE)
+    key = os.environ.get(known.key_env) or typer.prompt(
+        f"API key for {known.label} ({known.key_hint})", hide_input=True
+    )
+    growth = _growth(data_dir)
+    _request_call(lambda: growth.implementer.start(request_id, agent, key))
+    typer.echo(f"{known.label} is working on request {request_id} (this can take a while)...")
+    growth.implementer.wait()
+    request = growth.store.get(request_id)
+    typer.echo(request.log[-3000:])
+    if request.status != "ready":
+        raise _fail(f"request {request_id} {request.status}")
+    typer.echo(
+        f"Ready: read it with `tvpilot requests diff {request_id}`, "
+        f"then `tvpilot requests merge {request_id}` or `discard {request_id}`."
+    )
+
+
+@requests_app.command("diff")
+def requests_diff(request_id: str, data_dir: DataDirOption = None) -> None:
+    """Show the change a coding agent made for a request."""
+    typer.echo(_request_call(lambda: _growth(data_dir).implementer.diff(request_id)))
+
+
+@requests_app.command("merge")
+def requests_merge(request_id: str, data_dir: DataDirOption = None) -> None:
+    """Merge a ready change into the current branch."""
+    _request_call(lambda: _growth(data_dir).implementer.merge(request_id))
+    typer.echo(f"Merged request {request_id}. Restart TVPilot to use it.")
+
+
+@requests_app.command("discard")
+def requests_discard(request_id: str, data_dir: DataDirOption = None) -> None:
+    """Drop a coding agent's change; the request is open again."""
+    _request_call(lambda: _growth(data_dir).implementer.discard(request_id))
+    typer.echo(f"Discarded the change for request {request_id}.")
 
 
 triggers_app = typer.Typer(

@@ -484,6 +484,19 @@ pre.spec {
   border: 0; border-radius: 50%; background: rgb(0 0 0 / 65%); color: #fff; font-size: 12px; cursor: pointer;
 }
 .issue { display: grid; grid-template-columns: 112px 1fr; gap: 10px; }
+
+/* --- requests -------------------------------------------------------------------------- */
+.request-form { display: flex; gap: 8px; margin: 10px 0; }
+.request-form input { flex: 1; min-width: 0; }
+.request-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.request { border: 1px solid var(--border); border-radius: 10px; padding: 10px; background: var(--surface); display: grid; gap: 6px; }
+.request .detail, .request .asked { margin: 0; font-size: 12.5px; }
+.request .asked { font-style: italic; }
+.request pre { margin: 0; max-height: 260px; overflow: auto; padding: 8px; border-radius: 8px; background: var(--surface-2); font-size: 12px; white-space: pre-wrap; }
+.request .buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.status-chip.working, .status-chip.ready { color: var(--accent, var(--pass)); }
+.status-chip.failed { color: var(--fail); }
+.status-chip.merged { color: var(--pass); }
 .issue > img { width: 112px; border-radius: 6px; border: 1px solid var(--border); cursor: zoom-in; }
 .issue.closed { opacity: .65; }
 .status-chip { font-size: 11px; font-weight: 700; text-transform: uppercase; padding: 1px 6px; border-radius: 4px; }

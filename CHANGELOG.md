@@ -7,6 +7,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Feature requests and self-growth. The chat can now add a log trigger, or remember the screen
+  showing now as a known problem. When nothing it can do does what was asked, it offers to save
+  a feature request, listed in the new **Requests** tab (`tvpilot requests`). **Implement with
+  AI** asks for a coding agent (Claude Code or Codex) and its API key, which is never saved. The
+  agent works on its own git branch, TVPilot runs ruff, mypy, and the tests on its change, and you
+  review the diff and merge or discard it.
+
 - Frozen screen detection. While watching, a screen that has not changed for a set number of
   minutes raises one issue with the screenshot and the debug log from just before it stopped
   changing. No model is involved. Set it in the Issues tab (**Report a frozen screen after**),

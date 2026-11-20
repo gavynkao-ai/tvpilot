@@ -359,6 +359,29 @@ your project. To try it on the simulator: run `tvpilot serve -d sim`, type `cras
 tab, add the crash screen with **Use current screen**, press Home, start watching, and type
 `crash` again.
 
+## Growing new features
+
+The chat does what it can with the actions it has: keys, goals, specs, watching for a frozen
+screen, log triggers ("tell me when a kernel panic is logged"), and patterns ("remember this
+screen as a problem"). When none of them does what you asked, it says so and offers to save a
+**feature request**. Requests are listed in the **Requests** tab, with your own words.
+
+A request can be handed to a coding agent: click **Implement with AI**, choose the agent
+(Claude Code or Codex, whichever CLI is installed), and enter an API key for a model that is
+good at writing code. The key goes only to the agent for that run and is never saved. The agent
+works in its own git worktree on the branch `tvpilot/request-NNNN`, never in the running copy.
+TVPilot then commits its change and runs ruff, mypy, and every test there. A change that passes
+is ready for you to read (**Show change**). Then **Merge** it into the current branch and restart
+TVPilot, or **Discard** it. Nothing the agent writes runs, or reaches the TV, before you merge.
+This needs TVPilot to run from a git checkout, with `uv` installed for the checks.
+
+```bash
+uv run tvpilot requests list
+uv run tvpilot requests implement 0001          # ANTHROPIC_API_KEY, or asks for it
+uv run tvpilot requests diff 0001
+uv run tvpilot requests merge 0001              # or: discard 0001
+```
+
 ## Test specs
 
 A spec is a YAML file with a name and a list of steps. Each step has one action:
@@ -406,6 +429,7 @@ error: my_test.yaml: invalid spec
 | `tvpilot discover` | Find Roku devices with SSDP |
 | `tvpilot serve -d DEVICE` | Open the web UI |
 | `tvpilot logs SOURCE...` | Follow debug logs from UART, Telnet, or SSH consoles |
+| `tvpilot requests list\|add\|implement\|diff\|merge\|discard` | Feature requests, and a coding agent that adds them |
 | `tvpilot watch -d DEVICE` | Watch the screen for known problems (and, with `--frozen-after MINUTES`, a frozen screen) and save issues |
 | `tvpilot patterns add\|list\|remove` | Manage the known-problem patterns |
 | `tvpilot sim [--port 8060]` | Run the simulated TV as a standalone server |
