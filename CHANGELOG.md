@@ -21,6 +21,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   validated.
 - Web UI: two camera scans at the same moment no longer open cameras concurrently, which could
   crash the capture backends on Windows.
+- Web UI: a tab in the background gives back its live view and log stream, and takes them again
+  when shown. Browsers allow six connections per site, so two open TVPilot tabs used them all and
+  the live view stayed blank.
 - Web UI: opening a serial port that a log session already has returns that session. A second
   one could never open the port and kept retrying ("access denied" on Windows).
 - The agent accepts a reply that has the action but leaves out `observation` and `reasoning`

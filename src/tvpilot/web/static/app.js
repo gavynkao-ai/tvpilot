@@ -665,6 +665,23 @@ function showLog(id) {
   renderLogSessions();
 }
 
+// A tab in the background gives back its long-lived connections, and takes them again when
+// it is shown. Browsers allow six connections per site, and each open tab holds the live view,
+// the event feed, and a log stream: two TVPilot tabs used them all, and the live view of the
+// one in front then waited forever.
+document.addEventListener("visibilitychange", () => {
+  const img = $("#screen");
+  if (document.hidden) {
+    img.onerror = null;
+    img.removeAttribute("src");
+    logs.stream?.close();
+    logs.stream = null;
+  } else {
+    startScreen(!img.hidden);
+    if (logs.current != null && !logs.stream) showLog(logs.current);
+  }
+});
+
 function formatTime(seconds) {
   const date = new Date(seconds * 1000);
   const pad = (n, width = 2) => String(n).padStart(width, "0");
