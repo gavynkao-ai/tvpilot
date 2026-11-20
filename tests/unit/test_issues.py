@@ -351,6 +351,91 @@ def test_watcher_keeps_the_log_around_the_issue(
         assert issues.get(issue.id).log_lines > issue.log_lines
 
 
+def test_watcher_reports_a_frozen_screen_once_per_still_period(
+    tmp_path: Path, crash_screen: Image.Image, home_screen: Image.Image, tv: SimulatedTV
+) -> None:
+    issues = IssueStore(tmp_path / "issues")
+    clock = Clock()
+    watcher = IssueWatcher(
+        SimulatorFrameSource(tv),
+        PatternStore(tmp_path / "patterns"),  # no patterns: only the frozen check
+        issues,
+        settings=WatchSettings(frozen_after=1800, log_after=0),
+        clock=clock,
+    )
+    assert watcher.check(home_screen) == []
+    clock.now += 1799
+    assert watcher.check(home_screen) == []
+    assert watcher.still_for == 1799
+    clock.now += 1
+    [issue] = watcher.check(home_screen)
+    assert (issue.kind, issue.pattern_id, issue.pattern_name) == (
+        "frozen",
+        "frozen",
+        "Screen unchanged for 30 min",
+    )
+    assert issues.file(issue.id, "screen.jpg").is_file()
+    clock.now += 3600
+    assert watcher.check(home_screen) == []  # the same still period: one issue
+    assert watcher.check(crash_screen) == []  # it changed...
+    clock.now += 1800
+    assert len(watcher.check(crash_screen)) == 1  # ...and froze again
+
+
+def test_a_changing_screen_is_not_frozen(
+    tmp_path: Path, crash_screen: Image.Image, home_screen: Image.Image, tv: SimulatedTV
+) -> None:
+    clock = Clock()
+    watcher = IssueWatcher(
+        SimulatorFrameSource(tv),
+        PatternStore(tmp_path / "patterns"),
+        IssueStore(tmp_path / "issues"),
+        settings=WatchSettings(frozen_after=60, log_after=0),
+        clock=clock,
+    )
+    for n in range(20):  # a minute and a half of video
+        clock.now += 5
+        assert watcher.check(crash_screen if n % 2 else home_screen) == []
+    off = IssueWatcher(
+        SimulatorFrameSource(tv),
+        PatternStore(tmp_path / "patterns"),
+        IssueStore(tmp_path / "issues"),
+        clock=clock,
+    )
+    off.check(home_screen)
+    clock.now += 99999
+    assert off.check(home_screen) == []  # frozen_after is off by default
+    assert off.still_for == 0
+
+
+def test_frozen_issue_keeps_the_log_from_when_the_screen_stopped(
+    tmp_path: Path, tv: SimulatedTV
+) -> None:
+    issues = IssueStore(tmp_path / "issues")
+    with LogSession(SimulatorConsole(tv), name="uart") as console:
+        console.wait_connected(5)
+        watcher = IssueWatcher(
+            SimulatorFrameSource(tv),
+            PatternStore(tmp_path / "patterns"),
+            issues,
+            logs=lambda: [console],
+            settings=WatchSettings(frozen_after=0.3, log_before=5, log_after=0),
+        )
+        cursor = console.next_id
+        tv.press("Home")  # logged, then the screen stays still
+        deadline = time.monotonic() + 5
+        while not any("input: key Home" in line.text for line in console.lines_since(cursor)):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        screen = SimulatorFrameSource(tv).capture()
+        raised: list[Issue] = []
+        while not raised:
+            assert time.monotonic() < deadline
+            raised = watcher.check(screen)
+            time.sleep(0.05)
+        assert "input: key Home" in issues.file(raised[0].id, "log.txt").read_text()
+
+
 def test_watcher_thread(stores: tuple[PatternStore, IssueStore], tv: SimulatedTV) -> None:
     patterns, issues = stores
     raised: list[Issue] = []
@@ -519,6 +604,31 @@ def test_change_and_delete_patterns(client: TestClient, tv: SimulatedTV) -> None
     assert client.patch(f"/api/patterns/{pid}", json={"name": "x"}).status_code == 404
 
 
+def test_web_watch_reports_a_frozen_screen(
+    client: TestClient, state: WebState, tmp_path: Path
+) -> None:
+    assert client.get("/api/watch").json()["frozen_minutes"] == 0
+    assert client.put("/api/watch/settings", json={"frozen_minutes": -1}).status_code == 422
+    assert client.put("/api/watch/settings", json={"frozen_minutes": 2000}).status_code == 422
+    status = client.put("/api/watch/settings", json={"frozen_minutes": 0.005}).json()  # 0.3 s
+    assert status["frozen_minutes"] == 0.005
+    assert Issues(tmp_path / "data").frozen_minutes == 0.005  # remembered in the data dir
+    assert client.post("/api/watch/start").json()["running"] is True  # no pattern needed
+    deadline = time.monotonic() + 5
+    while not client.get("/api/issues").json():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    [issue] = client.get("/api/issues").json()
+    assert (issue["kind"], issue["pattern_id"]) == ("frozen", "frozen")
+    assert client.get("/api/watch").json()["still_seconds"] >= 0
+    # A change applies to the running watcher at once.
+    client.put("/api/watch/settings", json={"frozen_minutes": 30})
+    assert state.issues is not None
+    assert state.issues.watcher is not None
+    assert state.issues.watcher.settings.frozen_after == 1800
+    client.post("/api/watch/stop")
+
+
 def test_watch_and_issue_lifecycle(client: TestClient, state: WebState, tv: SimulatedTV) -> None:
     assert client.post("/api/watch/start").status_code == 400  # no patterns yet
     tv.fail("decoder hang")
@@ -626,6 +736,19 @@ def test_watch_command(tmp_path: Path, home_screen: Image.Image) -> None:
     assert "Watching for: Home" in result.output
     assert "ISSUE #1: Home" in result.output
     assert len(IssueStore(tmp_path / "data" / "issues").all()) == 1
+
+
+def test_watch_command_reports_a_frozen_screen(tmp_path: Path) -> None:
+    data = ["--data-dir", str(tmp_path / "data")]
+    result = runner.invoke(
+        app,
+        ["watch", "-d", "sim", "--frozen-after", "0.005", "--duration", "1", *data],
+    )  # 0.3 s: the simulator's home screen does not change
+    assert result.exit_code == 0, result.output
+    assert "Watching for: a screen frozen for 0.005 min" in result.output
+    assert "ISSUE #1: Screen unchanged for" in result.output
+    [issue] = IssueStore(tmp_path / "data" / "issues").all()
+    assert issue.kind == "frozen"
 
 
 def test_watch_needs_a_screen(tmp_path: Path, home_screen: Image.Image) -> None:

@@ -815,9 +815,18 @@ def watch(
     duration: Annotated[
         float | None, typer.Option(min=0, help="Stop after this many seconds.")
     ] = None,
+    frozen_after: Annotated[
+        float,
+        typer.Option(
+            min=0,
+            max=1440,
+            metavar="MINUTES",
+            help="Also report a screen that has not changed for this many minutes (0: off).",
+        ),
+    ] = 0,
 ) -> None:
-    """Watch the screen for known-bad screens, and the logs for trigger lines; save each
-    sighting as an issue."""
+    """Watch the screen for known-bad screens, a frozen screen, and the logs for trigger
+    lines; save each sighting as an issue."""
     root = data_dir or default_data_dir()
     triggers = _trigger_store(data_dir)
     try:
@@ -827,10 +836,10 @@ def watch(
         raise _fail(str(e), EXIT_USAGE) from e
     except TriggerError as e:
         raise _fail(str(e)) from e
-    if not patterns.all() and not active:
+    if not patterns.all() and not active and not frozen_after:
         raise _fail(
-            "nothing to watch for: add a pattern (tvpilot patterns add VIDEO) "
-            "or a log trigger (tvpilot triggers add NAME REGEX)",
+            "nothing to watch for: add a pattern (tvpilot patterns add VIDEO), "
+            "a log trigger (tvpilot triggers add NAME REGEX), or --frozen-after MINUTES",
             EXIT_USAGE,
         )
     if active and not log:
@@ -849,12 +858,15 @@ def watch(
                 logs=lambda: session.logs,
                 device=device,
                 on_issue=_print_issue,
-                settings=WatchSettings(interval=interval, cooldown=cooldown),
+                settings=WatchSettings(
+                    interval=interval, cooldown=cooldown, frozen_after=frozen_after * 60
+                ),
                 triggers=triggers,
             )
             names = ", ".join(
                 [pattern.name for pattern in patterns.all()]
                 + [f"log /{trigger.pattern}/" for trigger in active]
+                + ([f"a screen frozen for {frozen_after:g} min"] if frozen_after else [])
             )
             typer.echo(f"Watching for: {names}  (Ctrl+C to stop)")
             typer.echo(f"Issues are saved in {issues.root}")

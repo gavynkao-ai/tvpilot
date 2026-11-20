@@ -7,6 +7,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Frozen screen detection. While watching, a screen that has not changed for a set number of
+  minutes raises one issue with the screenshot and the debug log from just before it stopped
+  changing. No model is involved. Set it in the Issues tab (**Report a frozen screen after**),
+  with `tvpilot watch --frozen-after MINUTES`, or by asking in the chat, which proposes a new
+  `watch` action. The web setting is kept in the data folder.
+
 - A separate text model next to the vision model. The vision model handles everything that sends
   a screenshot. The text model handles `tvpilot edit` and web chat without a screen. Set it in
   *Model settings*, which now has a menu and a **Test** button for each model, or with

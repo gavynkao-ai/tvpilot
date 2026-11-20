@@ -6,7 +6,10 @@ lines. A found issue is announced on the event feed as ``{"type": "issue"}`` so 
 can notify.
 """
 
+import contextlib
+import json
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -24,6 +27,7 @@ from tvpilot.issues import (
     PatternError,
     PatternStore,
     TriggerError,
+    WatchSettings,
 )
 from tvpilot.issues.patterns import IMAGE_SUFFIXES
 from tvpilot.issues.triggers import TRIGGERS_FILE
@@ -34,6 +38,8 @@ if TYPE_CHECKING:
 
 MAX_UPLOAD = 1024 * 1024 * 1024  # 1 GB
 VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts"}
+WATCH_FILE = "watch.json"  # the watch settings made on the page, kept in the data dir
+MAX_FROZEN_MINUTES = 24 * 60
 
 
 class Issues:
@@ -45,10 +51,31 @@ class Issues:
         self.issues = IssueStore(data_dir / "issues")
         self.triggers = LogTriggerStore(data_dir / TRIGGERS_FILE)
         self.watcher: IssueWatcher | None = None
+        self.frozen_minutes = self._saved_frozen_minutes()
+
+    def set_frozen_minutes(self, minutes: float) -> None:
+        """Report a screen that has not changed for this many minutes (0: don't). Applies to
+        a running watcher at once, and is remembered in the data dir."""
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        (self.data_dir / WATCH_FILE).write_text(json.dumps({"frozen_minutes": minutes}) + "\n")
+        self.frozen_minutes = minutes
+        if self.watcher is not None:
+            self.watcher.settings = replace(self.watcher.settings, frozen_after=minutes * 60)
+
+    def _saved_frozen_minutes(self) -> float:
+        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
+            data = json.loads((self.data_dir / WATCH_FILE).read_text(encoding="utf-8"))
+            minutes = float(data.get("frozen_minutes", 0))
+            return minutes if 0 <= minutes <= MAX_FROZEN_MINUTES else 0.0
+        return 0.0
 
     def close(self) -> None:
         if self.watcher is not None:
             self.watcher.stop()
+
+
+class WatchChange(BaseModel):
+    frozen_minutes: float = Field(ge=0, le=MAX_FROZEN_MINUTES)  # 0: off
 
 
 class PatternFromScreen(BaseModel):
@@ -104,9 +131,18 @@ def start_watching(state: "WebState") -> None:
         has_triggers = bool(issues.triggers.enabled())
     except TriggerError as e:
         raise HTTPException(500, str(e)) from e
-    if not issues.patterns.all() and not has_triggers:
-        raise HTTPException(400, "add a pattern (a video or the screen) or a log trigger first")
-    if issues.watcher is None:
+    if not issues.patterns.all() and not has_triggers and not issues.frozen_minutes:
+        raise HTTPException(
+            400,
+            "add a pattern (a video or the screen) or a log trigger, "
+            "or set how long a frozen screen may last, first",
+        )
+    settings = replace(
+        state.watch_settings or WatchSettings(), frozen_after=issues.frozen_minutes * 60
+    )
+    if issues.watcher is not None:
+        issues.watcher.settings = settings
+    else:
         issues.watcher = IssueWatcher(
             state.screen,
             issues.patterns,
@@ -115,7 +151,7 @@ def start_watching(state: "WebState") -> None:
             device=state.device_label,
             on_issue=lambda issue: state.jobs.publish(issue_event(issue)),
             on_error=lambda message: state.jobs.publish({"type": "log", "message": message}),
-            settings=state.watch_settings,
+            settings=settings,
             triggers=issues.triggers,
         )
     issues.watcher.start()
@@ -256,7 +292,17 @@ def _add_watch_routes(app: FastAPI, state: "WebState") -> None:
             "error": watcher.error if watcher else "",
             "has_screen": state.screen is not None,
             "data_dir": str(issues.data_dir),
+            "frozen_minutes": issues.frozen_minutes,
+            "still_seconds": round(watcher.still_for) if watcher and watcher.running else 0,
         }
+
+    @app.put("/api/watch/settings")
+    def watch_settings(body: WatchChange) -> dict[str, Any]:
+        try:
+            store().set_frozen_minutes(body.frozen_minutes)
+        except OSError as e:
+            raise HTTPException(500, f"cannot save the watch settings: {e.strerror}") from e
+        return watch_status()
 
     @app.post("/api/watch/start")
     def watch_start() -> dict[str, Any]:

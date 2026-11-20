@@ -460,6 +460,8 @@ pre.spec {
 .pill.watching { background: color-mix(in srgb, var(--pass) 14%, transparent); color: var(--pass); }
 .pill.watching::before { animation: pulse 1.6s ease-in-out infinite; }
 .watch-error { margin: 0; color: var(--fail); font-size: 12.5px; }
+.frozen-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 8px 0 0; font-size: 13px; }
+.frozen-form input { width: 5.5em; }
 .section-title { margin: 8px 0 0; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .pattern-form { display: grid; gap: 8px; }
 .pattern-form .actions { margin-top: 0; }

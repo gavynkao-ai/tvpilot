@@ -351,6 +351,13 @@
             <button id="watch-toggle" class="btn primary small" type="button">Start watching</button>
           </div>
           <p id="watch-error" class="watch-error" hidden></p>
+          <form id="frozen-form" class="frozen-form">
+            <label for="frozen-minutes">Report a frozen screen after</label>
+            <input id="frozen-minutes" type="number" min="0" max="1440" step="1" value="0" />
+            <span>min</span>
+            <span class="muted small">(0 = off) The issue keeps the screen and the debug log from when it stopped changing.</span>
+            <span id="still-for" class="muted small"></span>
+          </form>
 
           <h3 class="section-title">Patterns</h3>
           <p class="muted small">

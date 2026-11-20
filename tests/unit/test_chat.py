@@ -102,6 +102,28 @@ def test_shorthand_actions_are_expanded(action: dict[str, Any], expected: dict[s
     assert answer.action == expected
 
 
+@pytest.mark.parametrize(
+    ("action", "minutes"),
+    [
+        ({"type": "watch", "frozen_minutes": 30}, 30.0),
+        ({"type": "watch", "frozen_minutes": "45"}, 45.0),
+        ({"watch": 30}, 30.0),
+    ],
+)
+def test_watch_action(action: dict[str, Any], minutes: float) -> None:
+    model = ScriptedModel([{"reply": "I will watch it.", "action": action}])
+    answer = ChatSession().ask(model, "畫面超過 30 分鐘沒有變化就回報並抓 log")
+    assert answer.action == {"type": "watch", "frozen_minutes": minutes}
+
+
+@pytest.mark.parametrize("minutes", [0, -5, 5000, True, "soon", None])
+def test_watch_action_needs_sensible_minutes(minutes: Any) -> None:
+    bad = {"reply": "Watching.", "action": {"type": "watch", "frozen_minutes": minutes}}
+    answer = ChatSession().ask(ScriptedModel([bad] * 2), "watch it")
+    assert answer.action is None
+    assert "frozen_minutes from 1 to 1440" in answer.text
+
+
 def test_shorthand_actions_are_still_validated() -> None:
     model = ScriptedModel([{"reply": "Off.", "action": {"press": "PowerOff"}}] * 2)
     answer = ChatSession().ask(model, "turn it off")

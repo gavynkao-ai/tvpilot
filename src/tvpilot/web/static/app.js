@@ -483,6 +483,13 @@ function actionCard(action) {
   } else if (action.type === "press") {
     card.append(el("div", { class: "what", text: t("Press {keys}", { keys: action.keys.join(", ") }) }));
     confirm(t("Press"), () => post("/api/press", { keys: action.keys }));
+  } else if (action.type === "watch") {
+    card.append(el("div", { class: "what", text: t("Watch the screen and report it when it has not changed for {minutes} min", { minutes: action.frozen_minutes }) }));
+    confirm(t("Start watching"), async () => {
+      await api("/api/watch/settings", { method: "PUT", body: JSON.stringify({ frozen_minutes: action.frozen_minutes }) });
+      await post("/api/watch/start");
+      await loadWatch();
+    });
   } else if (action.type === "spec") {
     const current = $("#spec-text").value;
     card.append(el("div", { class: "what", text: action.summary }));
@@ -1532,6 +1539,12 @@ async function changePattern(id, change) {
   await loadPatterns();
 }
 
+/** An issue's name in the page's language (a frozen screen's name is made by the server). */
+function issueName(issue) {
+  const frozen = issue.kind === "frozen" && /^Screen unchanged for (.+)$/.exec(issue.pattern_name);
+  return frozen ? t("Screen unchanged for {time}", { time: frozen[1] }) : issue.pattern_name;
+}
+
 function issueDetail(issue) {
   const log = el("pre", { text: t("Loading…") });
   fetch(`/api/issues/${issue.id}/log.txt`)
@@ -1542,6 +1555,7 @@ function issueDetail(issue) {
     // Raised by a log line: the screen at that moment, and the line (there is no sample).
     return el("div", { class: "issue-detail" }, el("pre", { class: "trigger-line", text: issue.trigger }), screen(t("Screen when the line arrived")), log);
   }
+  if (issue.kind === "frozen") return el("div", { class: "issue-detail" }, screen(t("The screen that stopped changing")), log);
   return el(
     "div",
     { class: "issue-detail" },
@@ -1593,7 +1607,7 @@ function renderIssues() {
         el(
           "div",
           { class: "issue-head" },
-          el("span", { class: "name", text: `#${issue.number} ${issue.pattern_name}` }),
+          el("span", { class: "name", text: `#${issue.number} ${issueName(issue)}` }),
           el("span", { class: `status-chip ${issue.status}`, text: t(issue.status) }),
         ),
         el("div", {
@@ -1601,6 +1615,8 @@ function renderIssues() {
           text:
             issue.kind === "log"
               ? t("{time} · log: {line} · {lines} log lines", { time: formatDate(issue.created), line: issue.trigger, lines: issue.log_lines })
+              : issue.kind === "frozen"
+              ? t("{time} · {lines} log lines", { time: formatDate(issue.created), lines: issue.log_lines })
               : t("{time} · similarity {score} · {lines} log lines", { time: formatDate(issue.created), score: issue.score.toFixed(2), lines: issue.log_lines }),
         }),
         el("div", { class: "buttons" }, details, status, remove),
@@ -1662,11 +1678,19 @@ async function loadWatch() {
   const status = await api("/api/watch");
   watch.running = status.running;
   watch.scores = status.scores;
+  const minutes = $("#frozen-minutes");
+  if (document.activeElement !== minutes) minutes.value = status.frozen_minutes;
+  $("#still-for").textContent =
+    watch.running && status.frozen_minutes > 0 ? t("Screen unchanged for {time}", { time: formatDuration(status.still_seconds) }) : "";
   $("#watch-error").hidden = !status.error;
   $("#watch-error").textContent = status.error;
   renderWatch();
   renderPatterns();
   setPolling(watch.running);
+}
+
+function formatDuration(seconds) {
+  return seconds < 60 ? t("{n} s", { n: seconds }) : t("{n} min", { n: Math.floor(seconds / 60) });
 }
 
 function setPolling(on) {
@@ -1680,7 +1704,7 @@ function setPolling(on) {
 function notifyIssue(issue) {
   loadIssues().catch(() => {});
   if (Date.now() / 1000 - issue.created > 30) return; // replayed after a reload: already announced
-  const title = t("Issue #{number}: {name}", { number: issue.number, name: issue.pattern_name });
+  const title = t("Issue #{number}: {name}", { number: issue.number, name: issueName(issue) });
   toast(title);
   feed().append(el("li", { class: "log issue-alert", text: title }));
   if ("Notification" in window && Notification.permission === "granted") {
@@ -1693,6 +1717,21 @@ function notifyIssue(issue) {
 }
 
 function setUpIssues() {
+  const saveFrozen = async () => {
+    const minutes = Number($("#frozen-minutes").value);
+    if (!Number.isFinite(minutes) || minutes < 0 || minutes > 1440) return toast(t("Enter 0 to 1440 minutes."));
+    try {
+      await api("/api/watch/settings", { method: "PUT", body: JSON.stringify({ frozen_minutes: minutes }) });
+      await loadWatch();
+    } catch (error) {
+      toast(error.message);
+    }
+  };
+  $("#frozen-minutes").addEventListener("change", saveFrozen);
+  $("#frozen-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    saveFrozen();
+  });
   $("#watch-toggle").addEventListener("click", async () => {
     if (!watch.running && "Notification" in window && Notification.permission === "default") {
       Notification.requestPermission().catch(() => {});

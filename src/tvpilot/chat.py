@@ -30,8 +30,9 @@ MAX_OUTPUT_TOKENS = 8192
 DEFAULT_GOAL_STEPS = 15
 MAX_GOAL_STEPS = 100
 MAX_APP_NAME = 100
+MAX_FROZEN_MINUTES = 24 * 60
 
-ActionType = Literal["launch", "goal", "press", "spec"]
+ActionType = Literal["launch", "goal", "press", "spec", "watch"]
 
 SYSTEM = f"""\
 You are the assistant in TVPilot, a tool for testing TV user interfaces. You chat with a QA \
@@ -46,6 +47,9 @@ needs several keys or looking at the screen. Give "goal" and optionally "max_ste
 "press Home". Allowed keys: {", ".join(AGENT_KEYS)}.
 - "spec": a complete test spec in "spec": a new one, or the edited version of the one in the \
 editor. Also give "summary": one sentence saying what it does or what changed.
+- "watch": keep watching the screen and report an issue, with the screenshot and the debug log, \
+when the screen has not changed for "frozen_minutes" minutes (a hang or a frozen picture). It \
+keeps running after this reply; no model is needed for it.
 - "none": you are only answering.
 
 {STEP_FORMS}
@@ -55,6 +59,8 @@ Choosing the action:
 - The user wants something else done on the TV now ("start playing", "go to Settings", in any \
 language) -> "goal", or "press" if one or two obvious keys do it. Do not answer that with a spec.
 - The user asks for a test or spec, or a change to the spec in the editor -> "spec".
+- The user wants the screen monitored over time and told when it stops changing, freezes, or \
+hangs ("report if nothing changes for 30 minutes", in any language) -> "watch".
 - A question -> "none".
 
 Writing specs:
@@ -96,13 +102,17 @@ CHAT_SCHEMA: dict[str, Any] = {
         "action": {
             "type": "object",
             "properties": {
-                "type": {"type": "string", "enum": ["none", "launch", "goal", "press", "spec"]},
+                "type": {
+                    "type": "string",
+                    "enum": ["none", "launch", "goal", "press", "spec", "watch"],
+                },
                 "app": {"type": "string"},
                 "goal": {"type": "string"},
                 "max_steps": {"type": "integer"},
                 "keys": {"type": "array", "items": {"type": "string", "enum": list(AGENT_KEYS)}},
                 "summary": {"type": "string"},
                 "spec": SPEC_SCHEMA,
+                "frozen_minutes": {"type": "number"},
             },
             "required": ["type"],
         },
@@ -292,6 +302,8 @@ def _validate_action(raw: Any, *, reply: str = "") -> dict[str, Any] | None:
         if not_allowed:
             raise ValueError(f"keys not allowed: {', '.join(not_allowed)}")
         return {"type": "press", "keys": keys}
+    if kind == "watch":
+        return {"type": "watch", "frozen_minutes": _frozen_minutes(raw.get("frozen_minutes"))}
     if kind == "spec":
         spec = _spec_from_action(raw, reply)
         summary = str(raw.get("summary") or "").strip() or spec.name
@@ -300,7 +312,32 @@ def _validate_action(raw: Any, *, reply: str = "") -> dict[str, Any] | None:
 
 
 # Where a shorthand action's value goes: {"launch": "Tubi"} means {"type": "launch", "app": ...}.
-_SHORTHAND_FIELDS = {"launch": "app", "press": "keys", "goal": "goal", "spec": "spec"}
+_SHORTHAND_FIELDS = {
+    "launch": "app",
+    "press": "keys",
+    "goal": "goal",
+    "spec": "spec",
+    "watch": "frozen_minutes",
+}
+
+
+def _frozen_minutes(value: Any) -> float:
+    """A watch action's minutes, as a number in range. Raises ValueError."""
+    if isinstance(value, str):
+        value = _number(value)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        value = None
+    if value is None or not 0 < value <= MAX_FROZEN_MINUTES:
+        raise ValueError(f"a watch action needs frozen_minutes from 1 to {MAX_FROZEN_MINUTES}")
+    return float(value)
+
+
+def _number(text: str) -> float | None:
+    """A number a model wrote as text ("30"), else None."""
+    try:
+        return float(text.strip())
+    except ValueError:
+        return None
 
 
 def _expand_shorthand(raw: dict[str, Any]) -> dict[str, Any]:

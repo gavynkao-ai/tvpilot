@@ -334,10 +334,22 @@ Lower a pattern's threshold (default 0.90) if it misses the problem, raise it if
 normal screens. Samples taken from the same video source (capture card or screenshots) match
 best; a phone video of the TV works only roughly.
 
+### Frozen screens
+
+TVPilot can also report a screen that stops changing: a hung player, a frozen picture, or a
+menu that no longer responds. In the **Issues** tab, set **Report a frozen screen after** N
+minutes and start watching (no pattern is needed). Or ask in the chat ("report it if the screen
+does not change for 30 minutes") and confirm the proposal. When the screen has not changed for
+that long, TVPilot saves one issue with the screenshot and the debug log from just before it
+stopped changing. It reports again only after the screen has changed. This uses no model: each
+check compares the screen with the one from when it last changed. A still screen seen through a
+camera scores about 0.9998, and playing video about 0.94; anything below 0.99 counts as a change.
+
 ```bash
 uv run tvpilot patterns add crash.mp4 --name "Decoder crash"
 uv run tvpilot patterns list
 uv run tvpilot watch -d 192.168.1.20 --screen 0 --log serial:/dev/ttyUSB0
+uv run tvpilot watch -d 192.168.1.20 --screen 0 --log COM5 --frozen-after 30   # frozen screens
 uv run tvpilot serve -d 192.168.1.20 --screen 0 --watch     # start watching with the web UI
 ```
 
@@ -394,7 +406,7 @@ error: my_test.yaml: invalid spec
 | `tvpilot discover` | Find Roku devices with SSDP |
 | `tvpilot serve -d DEVICE` | Open the web UI |
 | `tvpilot logs SOURCE...` | Follow debug logs from UART, Telnet, or SSH consoles |
-| `tvpilot watch -d DEVICE` | Watch the screen for known problems and save issues |
+| `tvpilot watch -d DEVICE` | Watch the screen for known problems (and, with `--frozen-after MINUTES`, a frozen screen) and save issues |
 | `tvpilot patterns add\|list\|remove` | Manage the known-problem patterns |
 | `tvpilot sim [--port 8060]` | Run the simulated TV as a standalone server |
 

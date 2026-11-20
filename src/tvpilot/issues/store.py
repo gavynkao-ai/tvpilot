@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 Status = Literal["open", "closed"]
-Kind = Literal["screen", "log"]  # raised by a known-bad screen, or by a log trigger
+# Raised by a known-bad screen, a log trigger, or a screen that stopped changing.
+Kind = Literal["screen", "log", "frozen"]
 FILES = ("screen.jpg", "sample.jpg", "log.txt")
 
 

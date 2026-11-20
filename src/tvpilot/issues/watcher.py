@@ -8,6 +8,12 @@ lines from ``log_before`` seconds before to ``log_after`` seconds after.
 
 Each check also reads the log lines that arrived since the last one: a line matching a log
 trigger raises an issue with the screen at that moment (see :mod:`tvpilot.issues.triggers`).
+
+With ``frozen_after`` set, a screen that has not changed for that long raises a "frozen" issue
+(a hung player, a stuck menu) with the log from just before it stopped changing. "Not changed"
+means every check still looks like the screen at the start (similarity at least
+``still_similarity``), so a slow fade counts as a change. One issue per still period: the
+screen has to change before it can raise again.
 """
 
 import threading
@@ -17,7 +23,7 @@ from dataclasses import dataclass
 
 from PIL import Image
 
-from tvpilot.issues.features import FeatureError, signature
+from tvpilot.issues.features import FeatureError, Signature, signature, similarity
 from tvpilot.issues.patterns import Match, PatternStore
 from tvpilot.issues.store import Issue, IssueStore
 from tvpilot.issues.triggers import LogTrigger, LogTriggerStore, TriggerError
@@ -30,6 +36,10 @@ COOLDOWN = 60.0
 LOG_BEFORE = 30.0
 LOG_AFTER = 5.0
 SCREEN_WIDTH = 1280
+# A still TV seen through a camera scores 0.9998 against itself; video that is playing scores
+# about 0.94 from one check to the next (measured with a webcam aimed at a TV).
+STILL_SIMILARITY = 0.99
+FROZEN_ID = "frozen"
 
 
 @dataclass(frozen=True)
@@ -38,6 +48,8 @@ class WatchSettings:
     cooldown: float = COOLDOWN
     log_before: float = LOG_BEFORE
     log_after: float = LOG_AFTER
+    frozen_after: float = 0.0  # seconds without a change that raise an issue; 0: off
+    still_similarity: float = STILL_SIMILARITY
 
 
 class IssueWatcher:
@@ -71,6 +83,9 @@ class IssueWatcher:
         self._last_issue: dict[str, float] = {}
         self._showing: set[str] = set()  # patterns whose issue is still on screen
         self._cursors: dict[LogSession, int] = {}  # the next log line to check, per session
+        self._still: Signature | None = None  # the screen when it last changed
+        self._still_since = 0.0
+        self._frozen_raised = False  # this still period has its issue already
         self.scores: dict[str, float] = {}  # the latest score of each pattern, for display
         self.error = ""
         self._stop = threading.Event()
@@ -99,7 +114,18 @@ class IssueWatcher:
         return the issues raised."""
         now = self._clock()
         raised = self._check_logs(image, now)
-        matches = self.patterns.best_matches(signature(image)) if self.patterns.all() else []
+        frozen_on = self.settings.frozen_after > 0
+        if not self.patterns.all() and not frozen_on:
+            self._still = None
+            with self._lock:
+                self.scores = {}
+            return raised
+        sig = signature(image)
+        if frozen_on:
+            raised.extend(self._check_frozen(sig, image, now))
+        else:
+            self._still = None
+        matches = self.patterns.best_matches(sig) if self.patterns.all() else []
         with self._lock:
             self.scores = {match.pattern.id: round(match.score, 3) for match in matches}
         for match in matches:
@@ -119,6 +145,37 @@ class IssueWatcher:
                 self._showing.add(pid)
                 raised.append(self._raise(match, image, now))
         return raised
+
+    @property
+    def still_for(self) -> float:
+        """Seconds the screen has not changed (0 when not checking for a frozen screen)."""
+        return 0.0 if self._still is None else max(0.0, self._clock() - self._still_since)
+
+    def _check_frozen(self, sig: Signature, image: Image.Image, now: float) -> list[Issue]:
+        if self._still is None or similarity(self._still, sig) < self.settings.still_similarity:
+            self._still, self._still_since, self._frozen_raised = sig, now, False
+            return []
+        if self._frozen_raised or now - self._still_since < self.settings.frozen_after:
+            return []
+        self._frozen_raised = True
+        return [self._raise_frozen(image, now)]
+
+    def _raise_frozen(self, image: Image.Image, now: float) -> Issue:
+        still = now - self._still_since
+        # The interesting log is around the moment the screen stopped changing, not just now.
+        lines = self._log_lines(self._still_since - self.settings.log_before, now)
+        issue = self.issues.create(
+            pattern_id=FROZEN_ID,
+            pattern_name=f"Screen unchanged for {_minutes(still)}",
+            score=1.0,
+            device=self.device,
+            screen=encode_jpeg(image, max_width=SCREEN_WIDTH, quality=85),
+            sample=None,
+            log=_format(lines),
+            log_lines=len(lines),
+            kind="frozen",
+        )
+        return self._announce(issue, now)
 
     def _check_logs(self, image: Image.Image, now: float) -> list[Issue]:
         """Raise an issue for each trigger that one of the new log lines matches."""
@@ -227,6 +284,11 @@ class IssueWatcher:
                 return
             elapsed = time.monotonic() - started
             self._stop.wait(max(0.0, self.settings.interval - elapsed))
+
+
+def _minutes(seconds: float) -> str:
+    minutes = seconds / 60
+    return f"{minutes:.0f} min" if minutes >= 1 else f"{seconds:.0f} s"
 
 
 def _format(lines: Sequence[LogLine]) -> str:
