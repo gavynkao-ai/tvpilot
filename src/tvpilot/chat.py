@@ -8,6 +8,7 @@ confirms.
 """
 
 import json
+import re
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -333,11 +334,9 @@ def _frozen_minutes(value: Any) -> float:
 
 
 def _number(text: str) -> float | None:
-    """A number a model wrote as text ("30"), else None."""
-    try:
-        return float(text.strip())
-    except ValueError:
-        return None
+    """The number in text a model wrote ("30", "30 minutes", "30分鐘"), else None."""
+    found = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(?:min(?:ute)?s?|分鐘|分)?\s*", text, re.IGNORECASE)
+    return float(found.group(1)) if found else None
 
 
 def _expand_shorthand(raw: dict[str, Any]) -> dict[str, Any]:

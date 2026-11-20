@@ -107,6 +107,8 @@ def test_shorthand_actions_are_expanded(action: dict[str, Any], expected: dict[s
     [
         ({"type": "watch", "frozen_minutes": 30}, 30.0),
         ({"type": "watch", "frozen_minutes": "45"}, 45.0),
+        ({"type": "watch", "frozen_minutes": "30 minutes"}, 30.0),
+        ({"type": "watch", "frozen_minutes": "30分鐘"}, 30.0),
         ({"watch": 30}, 30.0),
     ],
 )
@@ -116,7 +118,7 @@ def test_watch_action(action: dict[str, Any], minutes: float) -> None:
     assert answer.action == {"type": "watch", "frozen_minutes": minutes}
 
 
-@pytest.mark.parametrize("minutes", [0, -5, 5000, True, "soon", None])
+@pytest.mark.parametrize("minutes", [0, -5, 5000, True, "soon", "1 hour", None])
 def test_watch_action_needs_sensible_minutes(minutes: Any) -> None:
     bad = {"reply": "Watching.", "action": {"type": "watch", "frozen_minutes": minutes}}
     answer = ChatSession().ask(ScriptedModel([bad] * 2), "watch it")
