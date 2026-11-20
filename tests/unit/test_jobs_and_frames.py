@@ -173,9 +173,14 @@ def test_frame_loop_keeps_its_rate_when_reads_are_slow(monkeypatch: pytest.Monke
 
 
 def test_reader_reports_its_frame_rate() -> None:
-    source = Counter()
-    shared = LatestFrame(source, fps=50)
+    shared = LatestFrame(Counter(), fps=50)
     assert shared.rate == 0.0
-    with shared:
-        time.sleep(0.4)
-        assert 10 < shared.rate < 80
+    shared._times.extend([10.0, 10.1, 10.2, 10.3, 10.4])  # five frames 100 ms apart
+    assert shared.rate == pytest.approx(10.0)
+    # The reader thread records the times. How fast it runs depends on the machine (a CI Mac
+    # managed 7.5 of 50 fps), so only check that it reports something.
+    with LatestFrame(Counter(), fps=50) as live:
+        deadline = time.monotonic() + 5
+        while live.rate == 0.0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert live.rate > 0
