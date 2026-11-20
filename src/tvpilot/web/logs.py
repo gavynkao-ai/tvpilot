@@ -81,6 +81,15 @@ class LogRegistry:
     def sessions(self) -> list[LogSession]:
         return [session for _, session in self.items()]
 
+    def using_port(self, port: str) -> tuple[int, LogSession] | None:
+        """The session that has this serial port, if any (Windows names ignore case)."""
+        wanted = port.casefold()
+        for session_id, session in self.items():
+            transport = session.transport
+            if isinstance(transport, SerialTransport) and transport.port.casefold() == wanted:
+                return session_id, session
+        return None
+
     def close(self, session_id: int) -> None:
         with self._lock:
             session = self._sessions.pop(session_id, None)
@@ -176,6 +185,12 @@ def add_log_routes(app: FastAPI, state: "WebState") -> None:  # noqa: PLR0915 - 
     @app.post("/api/logs")
     def open_log(body: OpenLogRequest) -> dict[str, Any]:
         transport = _transport(state, body)
+        if isinstance(transport, SerialTransport):
+            # A serial port has one reader at a time; a second session could never open it and
+            # would retry forever ("access denied" on Windows). Hand back the one that has it.
+            existing = state.logs.using_port(transport.port)
+            if existing is not None:
+                return session_info(*existing)
         name = body.name or transport.label
         session = LogSession(transport, name=name, log_file=log_file_for(state.log_dir, name))
         session.start()

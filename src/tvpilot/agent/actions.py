@@ -38,8 +38,11 @@ class AgentAction(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    observation: str
-    reasoning: str
+    # The schema asks for both, but small local models behind servers that ignore the schema
+    # often answer with the action alone. They only explain the action, so an answer without
+    # them is still usable; the action and keys are what get checked.
+    observation: str = ""
+    reasoning: str = ""
     action: Literal["press", "wait", "done", "fail"]
     keys: list[str] = []
     seconds: float = 0.0
@@ -74,7 +77,7 @@ class Verdict(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     passed: bool
-    reason: str
+    reason: str = ""  # asked for, but optional for the same reason as AgentAction's text
 
 
 ACTION_SCHEMA: dict[str, Any] = {

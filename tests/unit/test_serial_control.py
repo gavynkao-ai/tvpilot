@@ -172,3 +172,19 @@ def test_web_serial_controls_are_for_serial_ports(tmp_path: Path, roku: RokuDevi
         assert response.status_code == 400
         assert "not a serial port" in response.json()["detail"]
         assert client.get("/api/logs").json()["sessions"][0]["serial"] is False
+
+
+def test_web_opening_a_port_twice_returns_the_open_session(
+    tmp_path: Path, roku: RokuDevice
+) -> None:
+    """A serial port has one reader: a second "open" must not start a session that can never
+    open it (Windows: access denied, retried forever)."""
+    state = WebState(
+        device=roku, device_label="sim", screen=None, specs_dir=tmp_path, model_factory=lambda: None
+    )
+    client = TestClient(create_app(state))
+    with LogSession(SerialTransport("COM5")) as session:  # never started: no real port needed
+        session_id = state.logs.adopt(session)
+        again = client.post("/api/logs", json={"source": "com5"}).json()
+        assert again["id"] == session_id
+        assert len(client.get("/api/logs").json()["sessions"]) == 1

@@ -20,6 +20,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   validated.
 - Web UI: two camera scans at the same moment no longer open cameras concurrently, which could
   crash the capture backends on Windows.
+- Web UI: opening a serial port that a log session already has returns that session. A second
+  one could never open the port and kept retrying ("access denied" on Windows).
+- The agent accepts a reply that has the action but leaves out `observation` and `reasoning`
+  (and a screen check without `reason`), as small local models often do. The action and its
+  keys are still validated.
 
 - Web UI: scanning for cameras says how many it found and selects the first one, so its
   preview shows (they were only added to the closed list). The live view no longer fails, and

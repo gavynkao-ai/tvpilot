@@ -220,6 +220,16 @@ def test_parse_reply_rejects_bad_actions(reply: dict[str, Any], error: str) -> N
         parse_reply(json.dumps(reply), AgentAction)
 
 
+def test_a_bare_action_without_explanations_is_accepted() -> None:
+    """Small local models often leave out observation and reasoning; the action still counts,
+    and is still checked."""
+    action = parse_reply('{"action": "press", "keys": ["Back"]}', AgentAction)
+    assert (action.summary(), action.observation, action.reasoning) == ("press Back", "", "")
+    assert parse_reply('{"passed": false}', Verdict) == Verdict(passed=False, reason="")
+    with pytest.raises(ValueError, match="keys not allowed: PowerOff"):
+        parse_reply('{"action": "press", "keys": ["PowerOff"]}', AgentAction)
+
+
 def test_too_many_keys_presses_the_first_five() -> None:
     action = AgentAction(observation="", reasoning="", action="press", keys=["Down"] * 7)
     assert action.keys == ["Down"] * 5
