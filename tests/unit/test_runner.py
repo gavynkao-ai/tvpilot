@@ -198,7 +198,8 @@ def test_goal_step_records_trace_and_usage() -> None:
 
 
 def test_failed_goal_keeps_trace() -> None:
-    runner, _ = agent_runner([{"observation": "x", "reasoning": "impossible", "action": "fail"}])
+    fail = {"observation": "x", "reasoning": "impossible", "action": "fail"}
+    runner, _ = agent_runner([fail, fail])  # giving up at once is asked again first
     result = runner.run(parse_spec({"name": "g", "steps": [{"goal": "fly"}]}))
     assert result.steps[0].status is StepStatus.FAILED
     assert result.steps[0].message == "agent gave up: impossible"

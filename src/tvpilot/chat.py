@@ -1,8 +1,9 @@
 """A conversation with the model about the TV, the spec being edited, and the last run.
 
 Each question is sent with the current screenshot, the spec in the editor, a summary of the last
-run (with the screenshot where it failed), and recent messages. The model answers in text and may
-propose one action (open an app, run a goal, press keys, or a new version of the spec).
+run (with the screenshot where it failed), and recent messages. The model answers in text and
+proposes actions, one for each thing asked (open an app, run a goal, press keys, a new version
+of the spec, ...); several become one "steps" action run in order.
 Proposals are only returned to the caller; nothing touches the TV or a file until the user
 confirms.
 """
@@ -34,8 +35,12 @@ MAX_APP_NAME = 100
 MAX_FROZEN_MINUTES = 24 * 60
 
 ActionType = Literal[
-    "launch", "goal", "press", "spec", "run", "watch", "trigger", "pattern", "request"
+    "launch", "goal", "press", "spec", "run", "watch", "trigger", "pattern", "request", "steps"
 ]
+MAX_STEPS = 6  # actions in one "steps" action
+# What a "steps" action may chain: everything that does something; not a spec for the editor or
+# a feature request, and no steps inside steps.
+STEP_ACTIONS = ("launch", "goal", "press", "run", "watch", "trigger", "pattern")
 MAX_ROUNDS = 1000
 MAX_SPECS_IN_CONTEXT = 60
 MAX_NAME = 80  # trigger and pattern names, as their stores allow
@@ -48,7 +53,10 @@ You are the assistant in TVPilot, a tool for testing TV user interfaces. You cha
 engineer. Each message comes with a screenshot of the TV screen right now, and when available the \
 test spec open in their editor and the result of their last run.
 
-You may propose at most one action per reply. Nothing happens until the user confirms it.
+You propose "actions": a list with one action for each thing the user asked for, in the order \
+they should happen (at most {MAX_STEPS}). Nothing happens until the user confirms them; they then \
+run one after another; a step that fails does not stop the rest. A "spec" or \
+"request" action must be the only one. The action types:
 - "launch": open an installed app directly, by name or ID in "app" (fast and reliable).
 - "goal": a vision agent navigates the TV until the goal is visible. Use it for anything that \
 needs several keys or looking at the screen. Give "goal" and optionally "max_steps".
@@ -72,7 +80,7 @@ Play both plays and pauses). Confirming it also starts watching.
 - "request": nothing above can do what the user asked. Give "summary" (one line: the feature \
 that would do it) and "detail" (why the actions above cannot, and what is needed). The user \
 can save it as a feature request for TVPilot to add later.
-- "none": you are only answering.
+When you are only answering, "actions" is empty.
 
 {STEP_FORMS}
 
@@ -92,7 +100,12 @@ or the one showing now -> "pattern" (with "attachment" and "keys" when they ask 
 - Before saying something cannot be done, check whether one of the actions above, or a spec, \
 does it. Only if none does -> "request". Never pretend: do not offer an action that does not \
 really do what was asked.
-- A question -> "none".
+- The user asks for several of these in one message -> one action for each part, in order. \
+Never drop a part: everything your reply says will be done needs its own action. Example: \
+"open Tubi, play a live channel, report it if the picture does not change for 10 minutes" -> \
+[launch Tubi, goal "a live channel is playing in Tubi", watch 10 minutes]. A goal after a \
+launch names the app it happens in.
+- A question -> no actions.
 
 Writing specs:
 - Start from a known state: press Home first, unless the user says otherwise.
@@ -120,53 +133,59 @@ Rules:
 thought, the screenshot), then propose a corrected spec if a spec change would fix it.
 - When editing a spec, change only what was asked and keep everything else as it is.
 - Never say an action was done; say what will happen when they confirm it.
-- Reply in the language the user writes in. Be brief: a few sentences.
+- Reply in the language the user writes in. Chinese written in Traditional characters gets a \
+reply in Traditional characters (開啟, 節目, 畫面), never Simplified. Be brief: a few sentences.
 
 Reply with one JSON object that always has both keys:
-{{"reply": "...", "action": {{"type": "none"}}}}. Use the concrete action's fields instead
-of "none" whenever the user asks you to do something on the TV or to write/edit a spec."""
+{{"reply": "...", "actions": [{{"type": "launch", "app": "..."}}, ...]}}, or "actions": [] when \
+you are only answering. Give actions whenever the user asks you to do something on the TV or to \
+write/edit a spec."""
 
+_ACTION_FIELDS: dict[str, Any] = {
+    "app": {"type": "string"},
+    "goal": {"type": "string"},
+    "max_steps": {"type": "integer"},
+    "keys": {"type": "array", "items": {"type": "string", "enum": list(AGENT_KEYS)}},
+    "summary": {"type": "string"},
+    "spec": SPEC_SCHEMA,
+    "frozen_minutes": {"type": "number"},
+    "name": {"type": "string"},
+    "pattern": {"type": "string"},
+    "detail": {"type": "string"},
+    "attachment": {"type": "string"},
+    "path": {"type": "string"},
+    "repeat": {"type": "integer"},
+    "stop_on_failure": {"type": "boolean"},
+}
+_ACTION_TYPES = ["none", "launch", "goal", "press", "spec", "run", "watch", "trigger"]
+_ACTION_TYPES += ["pattern", "request", "steps"]
+_ACTION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "type": {"type": "string", "enum": _ACTION_TYPES},
+        **_ACTION_FIELDS,
+        "actions": {
+            "type": "array",
+            "maxItems": MAX_STEPS,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string", "enum": list(STEP_ACTIONS)},
+                    **_ACTION_FIELDS,
+                },
+                "required": ["type"],
+            },
+        },
+    },
+    "required": ["type"],
+}
 CHAT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "reply": {"type": "string"},
-        "action": {
-            "type": "object",
-            "properties": {
-                "type": {
-                    "type": "string",
-                    "enum": [
-                        "none",
-                        "launch",
-                        "goal",
-                        "press",
-                        "spec",
-                        "run",
-                        "watch",
-                        "trigger",
-                        "pattern",
-                        "request",
-                    ],
-                },
-                "app": {"type": "string"},
-                "goal": {"type": "string"},
-                "max_steps": {"type": "integer"},
-                "keys": {"type": "array", "items": {"type": "string", "enum": list(AGENT_KEYS)}},
-                "summary": {"type": "string"},
-                "spec": SPEC_SCHEMA,
-                "frozen_minutes": {"type": "number"},
-                "name": {"type": "string"},
-                "pattern": {"type": "string"},
-                "detail": {"type": "string"},
-                "attachment": {"type": "string"},
-                "path": {"type": "string"},
-                "repeat": {"type": "integer"},
-                "stop_on_failure": {"type": "boolean"},
-            },
-            "required": ["type"],
-        },
+        "actions": {"type": "array", "maxItems": MAX_STEPS, "items": _ACTION_SCHEMA},
     },
-    "required": ["reply", "action"],
+    "required": ["reply", "actions"],
 }
 
 
@@ -346,13 +365,17 @@ def _ask(
             if not isinstance(data, dict) or not isinstance(data.get("reply"), str):
                 raise ValueError('the reply needs a "reply" string')
             text = data["reply"].strip()
-            # Models that leave the action out often meant one (the user asked to press a key):
+            proposed = _proposed(data)
+            # Models that leave the actions out often meant one (the user asked to press a key):
             # ask once more, then take the answer as it is rather than lose it.
-            if data.get("action") is None and attempt < ATTEMPTS - 1:
-                raise ValueError('the reply needs an "action" object')
+            last = attempt == ATTEMPTS - 1
+            if proposed is _MISSING and not last:
+                raise ValueError('the reply needs an "actions" list')
+            if not last:
+                _check_all_parts(text, proposed)
             # Try the action first, then a JSON block the model may have left in its prose.
             action = _validate_action(
-                data.get("action"),
+                None if proposed is _MISSING else proposed,
                 reply=data["reply"],
                 attachments=attachments,
                 specs=specs,
@@ -371,6 +394,50 @@ def _ask(
             f"{text}\n\n(The proposed action was invalid and was dropped: {error})", None, usage
         )
     raise LLMError(f"the model did not give a usable reply: {error}")
+
+
+_MISSING: Any = object()  # the reply has no actions at all
+
+
+def _proposed(data: dict[str, Any]) -> Any:
+    """The reply's action: its "actions" list (several become one "steps" action), or the older
+    single "action" some models still write; ``_MISSING`` when it has neither."""
+    if "actions" in data:
+        actions = data["actions"]
+        if isinstance(actions, dict):  # one action, not in a list
+            return actions
+        if not isinstance(actions, list):
+            raise ValueError('"actions" must be a list of action objects')
+        if not actions:
+            return None
+        return actions[0] if len(actions) == 1 else {"type": "steps", "actions": actions}
+    action = data.get("action")
+    return _MISSING if action is None else action  # a null action is left out, too
+
+
+# "1. open Tubi; 2. play ...": the parts a reply promises, numbered.
+# Full-width punctuation is written as escapes (Chinese replies use it); "1.5" is no part.
+_NUMBERED = re.compile("(?:^|[\\s\uff1b;\uff0c,\u3002\uff1a:])([1-9])\\s*[.\u3001)\uff09](?!\\d)")
+MIN_PARTS = 2  # numbered parts that make a list
+
+
+def _check_all_parts(reply: str, proposed: Any) -> None:
+    """A reply that numbers more things to do than it has actions dropped some: small models
+    describe every part and then give only the first action. Raises ValueError."""
+    numbers = {int(n) for n in _NUMBERED.findall(reply)}
+    if len(numbers) < MIN_PARTS:
+        return
+    if proposed is _MISSING or proposed is None:
+        count = 0
+    elif isinstance(proposed, dict) and proposed.get("type") == "steps":
+        count = len(proposed.get("actions") or [])
+    else:
+        count = 1
+    if count < len(numbers):
+        raise ValueError(
+            f"your reply lists {len(numbers)} things to do but gives {count} action(s); "
+            'give one action in "actions" for each of them, in order'
+        )
 
 
 def _validate_action(
@@ -396,10 +463,45 @@ def _validate_action(
         return _pattern(raw, attachments)
     if kind == "run":
         return _run(raw, specs, has_editor_spec)
+    if kind == "steps":
+        return _steps(raw, reply, attachments, specs, has_editor_spec)
     check = _CHECKS.get(kind) if isinstance(kind, str) else None
     if check is None:
         raise ValueError(f"unknown action type {kind!r}")
     return check(raw)
+
+
+def _steps(
+    raw: dict[str, Any],
+    reply: str,
+    attachments: Sequence[str],
+    specs: Sequence[str],
+    has_editor_spec: bool,
+) -> dict[str, Any]:
+    """Several actions in order, each checked like a single one."""
+    actions = raw.get("actions")
+    if not isinstance(actions, list) or not 1 <= len(actions) <= MAX_STEPS:
+        raise ValueError(f'a steps action needs "actions": a list of 1 to {MAX_STEPS} actions')
+    checked: list[dict[str, Any]] = []
+    for number, item in enumerate(actions, 1):
+        kind = _expand_shorthand(item).get("type") if isinstance(item, dict) else None
+        if kind not in STEP_ACTIONS:
+            raise ValueError(f"step {number}: steps can be {', '.join(STEP_ACTIONS)}, not {kind!r}")
+        try:
+            action = _validate_action(
+                item,
+                reply=reply,
+                attachments=attachments,
+                specs=specs,
+                has_editor_spec=has_editor_spec,
+            )
+        except (ValueError, SpecError) as e:
+            raise ValueError(f"step {number}: {e}") from e
+        if action is not None:
+            checked.append(action)
+    if len(checked) == 1:
+        return checked[0]  # one step is just that action
+    return {"type": "steps", "actions": checked}
 
 
 def _launch(raw: dict[str, Any]) -> dict[str, Any]:
@@ -516,6 +618,7 @@ _SHORTHAND_FIELDS = {
     "goal": "goal",
     "spec": "spec",
     "watch": "frozen_minutes",
+    "steps": "actions",
 }
 
 
@@ -545,9 +648,10 @@ def _number(text: str) -> float | None:
 
 
 def _expand_shorthand(raw: dict[str, Any]) -> dict[str, Any]:
-    """Small models write {"launch": "Tubi"} or {"press": "Home"} for an action. Turn that into
-    the canonical form, which is then validated like any other; anything else without a type
-    is an error, so the model is asked again instead of the action being dropped silently."""
+    """Small models write {"launch": "Tubi"}, {"press": "Home"}, or {"watch": {...fields}}.
+    Turn that into the canonical form, which is then validated like any other; anything else
+    without a type is an error, so the model is asked again instead of the action being dropped
+    silently."""
     if "type" in raw:
         return raw
     named = [kind for kind in _SHORTHAND_FIELDS if kind in raw]
@@ -555,6 +659,8 @@ def _expand_shorthand(raw: dict[str, Any]) -> dict[str, Any]:
         raise ValueError('the action needs a "type": none, launch, goal, press, or spec')
     kind = named[0]
     value = raw[kind]
+    if isinstance(value, dict) and "type" not in value:  # {"watch": {"frozen_minutes": 10}}
+        return {**{k: v for k, v in raw.items() if k != kind}, **value, "type": kind}
     if kind == "press" and isinstance(value, str):
         value = [value]
     return {

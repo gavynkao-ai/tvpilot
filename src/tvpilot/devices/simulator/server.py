@@ -85,6 +85,15 @@ class _ECPHandler(BaseHTTPRequestHandler):
             for tag, value in fields.items():
                 ET.SubElement(root, tag).text = value
             self._send_xml(root)
+        elif path == "/query/media-player":
+            # Simulated apps play on-demand video: never live.
+            root = ET.Element("player", state="none", error="false")
+            active = tv.active_app
+            if active is not None and tv.loading is None:
+                root.set("state", "play" if tv.playing else "pause")
+                ET.SubElement(root, "plugin", id=active.id, name=active.name)
+                ET.SubElement(root, "is_live").text = "false"
+            self._send_xml(root)
         elif path == "/sim/screenshot.png":
             buffer = io.BytesIO()
             render(tv.view()).save(buffer, format="PNG")

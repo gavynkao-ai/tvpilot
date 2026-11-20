@@ -110,6 +110,7 @@ def test_shorthand_actions_are_expanded(action: dict[str, Any], expected: dict[s
         ({"type": "watch", "frozen_minutes": "30 minutes"}, 30.0),
         ({"type": "watch", "frozen_minutes": "30分鐘"}, 30.0),
         ({"watch": 30}, 30.0),
+        ({"watch": {"frozen_minutes": 10}}, 10.0),
     ],
 )
 def test_watch_action(action: dict[str, Any], minutes: float) -> None:
@@ -351,7 +352,7 @@ def test_missing_action_is_retried_then_used() -> None:
     answer = ChatSession().ask(model, "Press Home")
     assert answer.action == {"type": "press", "keys": ["Home"]}
     assert answer.usage.total == 240
-    assert 'reply needs an "action" object' in model.calls[1].prompt
+    assert 'reply needs an "actions" list' in model.calls[1].prompt
 
 
 def test_null_action_is_retried() -> None:
@@ -363,7 +364,7 @@ def test_null_action_is_retried() -> None:
     )
     answer = ChatSession().ask(model, "Press Home")
     assert answer.action == {"type": "press", "keys": ["Home"]}
-    assert 'reply needs an "action" object' in model.calls[1].prompt
+    assert 'reply needs an "actions" list' in model.calls[1].prompt
 
 
 def test_missing_action_twice_keeps_the_answer() -> None:
@@ -415,3 +416,91 @@ def test_describe_passing_and_stopped_runs() -> None:
     assert describe_run(result).screenshots == ()
     result.stopped = True
     assert "stopped by the user" in describe_run(result).text
+
+
+def test_steps_action_chains_checked_actions() -> None:
+    steps = {
+        "type": "steps",
+        "actions": [
+            {"type": "launch", "app": "Tubi"},
+            {"goal": "a live channel is playing"},
+            {"type": "watch", "frozen_minutes": "10分鐘"},
+        ],
+    }
+    model = ScriptedModel([{"reply": "好的。", "action": steps}])
+    answer = ChatSession().ask(model, "打開Tubi 播放Live節目, 若超過10分鐘都還是同一個畫面就回報")
+    assert answer.action == {
+        "type": "steps",
+        "actions": [
+            {"type": "launch", "app": "Tubi"},
+            {"type": "goal", "goal": "a live channel is playing", "max_steps": 15},
+            {"type": "watch", "frozen_minutes": 10.0},
+        ],
+    }
+    assert "steps" in model.calls[0].system
+    assert model.calls[0].json_schema is not None
+    assert "actions" in str(model.calls[0].json_schema)
+
+
+def test_one_step_is_just_that_action() -> None:
+    steps = {"type": "steps", "actions": [{"type": "press", "keys": ["Home"]}]}
+    answer = ChatSession().ask(ScriptedModel([{"reply": "OK.", "action": steps}]), "home")
+    assert answer.action == {"type": "press", "keys": ["Home"]}
+
+
+@pytest.mark.parametrize(
+    ("actions", "error"),
+    [
+        ([], "a list of 1 to 6 actions"),
+        ([{"type": "press", "keys": ["Home"]}] * 7, "a list of 1 to 6 actions"),
+        ([{"type": "request", "summary": "x"}], "step 1: steps can be"),
+        ([{"type": "steps", "actions": []}], "step 1: steps can be"),
+        ([{"type": "launch", "app": "Tubi"}, {"type": "press", "keys": ["Power"]}], "step 2:"),
+    ],
+)
+def test_steps_action_is_checked(actions: list[Any], error: str) -> None:
+    bad = {"reply": "OK.", "action": {"type": "steps", "actions": actions}}
+    answer = ChatSession().ask(ScriptedModel([bad] * 2), "do it all")
+    assert answer.action is None
+    assert error in answer.text
+
+
+def test_actions_list_is_the_reply_format() -> None:
+    actions = [{"type": "launch", "app": "Tubi"}, {"type": "watch", "frozen_minutes": 10}]
+    model = ScriptedModel([{"reply": "OK.", "actions": actions}])
+    answer = ChatSession().ask(model, "open Tubi and watch it")
+    assert answer.action == {
+        "type": "steps",
+        "actions": [{"type": "launch", "app": "Tubi"}, {"type": "watch", "frozen_minutes": 10.0}],
+    }
+    single = ChatSession().ask(ScriptedModel([{"reply": "OK.", "actions": actions[:1]}]), "open")
+    assert single.action == {"type": "launch", "app": "Tubi"}
+    none = ChatSession().ask(ScriptedModel([{"reply": "It is Home.", "actions": []}]), "where?")
+    assert none.action is None
+
+
+def test_a_reply_that_drops_numbered_parts_is_asked_again() -> None:
+    dropped = {
+        "reply": "我將\uff1a1. 開啟Tubi\uff1b2. 播放Live節目\uff1b3. 10分鐘沒變化就回報。",
+        "actions": [{"type": "launch", "app": "Tubi"}],
+    }
+    full = {
+        "reply": "好的。",
+        "actions": [
+            {"type": "launch", "app": "Tubi"},
+            {"type": "goal", "goal": "a live channel is playing"},
+            {"type": "watch", "frozen_minutes": 10},
+        ],
+    }
+    model = ScriptedModel([dropped, full])
+    answer = ChatSession().ask(model, "打開Tubi 播放Live節目, 超過10分鐘同一個畫面就回報")
+    assert answer.action is not None
+    assert answer.action["type"] == "steps"
+    assert len(answer.action["actions"]) == 3
+    assert "lists 3 things to do but gives 1 action(s)" in model.calls[1].prompt
+
+
+def test_numbered_parts_are_not_checked_on_the_last_try() -> None:
+    dropped = {"reply": "1. open Tubi 2. play", "actions": [{"type": "launch", "app": "Tubi"}]}
+    answer = ChatSession().ask(ScriptedModel([dropped, dropped]), "open Tubi and play")
+    assert answer.action == {"type": "launch", "app": "Tubi"}

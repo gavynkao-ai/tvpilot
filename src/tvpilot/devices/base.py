@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 
 class DeviceError(Exception):
@@ -23,6 +23,23 @@ class DeviceInfo:
     serial: str
     software_version: str
     power_mode: str = ""
+
+
+@dataclass(frozen=True)
+class Playback:
+    """What the TV's media player reports: ``state`` is "play", "pause", "buffer", "close", or
+    "none" (nothing playing); ``live`` is None when the TV does not say."""
+
+    state: str
+    live: bool | None = None
+    app: str = ""
+
+
+@runtime_checkable
+class PlaybackDevice(Protocol):
+    """A TV that can report what its media player is doing (Roku: ``/query/media-player``)."""
+
+    def playback(self) -> Playback: ...
 
 
 class TVDevice(Protocol):

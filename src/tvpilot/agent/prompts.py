@@ -24,7 +24,11 @@ animating.
 
 Rules:
 - Report "done" only from what the screenshot shows, never from what you expect.
+- A loading spinner, a black screen, or an app's logo on a plain background means the app is \
+still starting: "wait", never "fail".
 - If the screen did not change after your last keys, try something different.
+- If a screen you saw before comes back, what you did there went in a circle: do something \
+else, such as moving the focus to another part of the screen.
 - Reply with a single JSON object and nothing else.
 """
 
@@ -33,6 +37,19 @@ You verify what a TV screen shows. You receive one screenshot and a statement. D
 the statement is true for what is visible right now. Judge only from the screenshot.
 Reply with a single JSON object: {"passed": true or false, "reason": "<one sentence>"}.
 """
+
+
+def navigate_system(apps: Sequence[str] = ()) -> str:
+    """The navigation instructions; with the TV's apps, the agent may open one directly."""
+    if not apps:
+        return NAVIGATE_SYSTEM
+    launch = (
+        '   - "launch": open an installed app directly, by its name in "app": one of '
+        f"{', '.join(apps)}. Use it whenever the goal needs an app that is not open yet: it "
+        "is faster and surer than finding the app's tile with keys.\n"
+    )
+    marker = '   - "done":'
+    return NAVIGATE_SYSTEM.replace(marker, launch + marker, 1)
 
 
 def navigate_prompt(

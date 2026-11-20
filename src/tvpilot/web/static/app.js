@@ -459,92 +459,172 @@ function diffBlock(before, after) {
   return pre;
 }
 
-function actionCard(action) {
-  const card = el("div", { class: "action-card" });
-  const buttons = el("div", { class: "buttons" });
-  const confirm = (label, run) => {
-    const button = el("button", { class: "btn primary small", type: "button", text: label });
-    button.addEventListener("click", async () => {
-      button.disabled = true;
-      try {
-        await run();
-        buttons.replaceWith(el("div", { class: "done", text: t("Done.") }));
-      } catch (error) {
-        button.disabled = false;
-        toast(error.message);
-      }
-    });
-    buttons.append(button);
-  };
-
+// What a chat action does: a description, extra elements for its card, the confirm button's
+// label, and run(), which returns the started job when the action starts one, else nothing.
+function actionPlan(action) {
+  const extras = [];
   if (action.type === "launch") {
-    card.append(el("div", { class: "what", text: t("Open the app {app}", { app: action.app }) }));
-    confirm(t("Open app"), () => post("/api/launch", { app: action.app }));
-  } else if (action.type === "goal") {
-    card.append(el("div", { class: "what", text: t("Run the agent: {goal}", { goal: action.goal }) }));
-    confirm(t("Run goal"), () => post("/api/goal", { text: action.goal, max_steps: action.max_steps }));
-  } else if (action.type === "press") {
-    card.append(el("div", { class: "what", text: t("Press {keys}", { keys: action.keys.join(", ") }) }));
-    confirm(t("Press"), () => post("/api/press", { keys: action.keys }));
-  } else if (action.type === "watch") {
-    card.append(el("div", { class: "what", text: t("Watch the screen and report it when it has not changed for {minutes} min", { minutes: action.frozen_minutes }) }));
-    confirm(t("Start watching"), async () => {
-      await api("/api/watch/settings", { method: "PUT", body: JSON.stringify({ frozen_minutes: action.frozen_minutes }) });
-      await post("/api/watch/start");
-      await loadWatch();
-    });
-  } else if (action.type === "trigger") {
-    card.append(el("div", { class: "what", text: t("Report an issue when a log line matches /{pattern}/ ({name})", { pattern: action.pattern, name: action.name }) }));
-    confirm(t("Add log trigger"), async () => {
-      await post("/api/log-triggers", { name: action.name, pattern: action.pattern });
-      await loadIssuesTab();
-    });
-  } else if (action.type === "pattern") {
+    return { what: t("Open the app {app}", { app: action.app }), extras, label: t("Open app"), run: async () => { await post("/api/launch", { app: action.app }); } };
+  }
+  if (action.type === "goal") {
+    return { what: t("Run the agent: {goal}", { goal: action.goal }), extras, label: t("Run goal"), run: async () => (await post("/api/goal", { text: action.goal, max_steps: action.max_steps })).job };
+  }
+  if (action.type === "press") {
+    return { what: t("Press {keys}", { keys: action.keys.join(", ") }), extras, label: t("Press"), run: async () => { await post("/api/press", { keys: action.keys }); } };
+  }
+  if (action.type === "watch") {
+    return {
+      what: t("Watch the screen and report it when it has not changed for {minutes} min", { minutes: action.frozen_minutes }),
+      extras,
+      label: t("Start watching"),
+      run: async () => {
+        await api("/api/watch/settings", { method: "PUT", body: JSON.stringify({ frozen_minutes: action.frozen_minutes }) });
+        await post("/api/watch/start");
+        await loadWatch();
+      },
+    };
+  }
+  if (action.type === "trigger") {
+    return {
+      what: t("Report an issue when a log line matches /{pattern}/ ({name})", { pattern: action.pattern, name: action.name }),
+      extras,
+      label: t("Add log trigger"),
+      run: async () => {
+        await post("/api/log-triggers", { name: action.name, pattern: action.pattern });
+        await loadIssuesTab();
+      },
+    };
+  }
+  if (action.type === "pattern") {
     const source = action.attachment ? t("the attached file") : t("the screen showing now");
     const keys = action.keys?.length ? t(", press {keys}", { keys: action.keys.join(", ") }) : "";
-    card.append(el("div", { class: "what", text: t("Watch for {name} (from {source}): when it appears{keys}, save the screen and the log", { name: action.name, source, keys }) }));
-    if (action.attachment) card.append(el("div", { class: "thumbs" }, el("img", { src: `/api/chat/attachments/${action.attachment}/preview.jpg`, alt: "" })));
-    confirm(t("Add and start watching"), async () => {
-      if (action.attachment) {
-        await post("/api/patterns/from-attachment", { attachment: action.attachment, name: action.name, keys: action.keys ?? [] });
-      } else {
-        await post("/api/patterns/from-screen", { name: action.name, keys: action.keys ?? [] });
-        await post("/api/watch/start");
-      }
-      await loadIssuesTab();
-    });
-  } else if (action.type === "run") {
+    if (action.attachment) extras.push(el("div", { class: "thumbs" }, el("img", { src: `/api/chat/attachments/${action.attachment}/preview.jpg`, alt: "" })));
+    return {
+      what: t("Watch for {name} (from {source}): when it appears{keys}, save the screen and the log", { name: action.name, source, keys }),
+      extras,
+      label: t("Add and start watching"),
+      run: async () => {
+        if (action.attachment) {
+          await post("/api/patterns/from-attachment", { attachment: action.attachment, name: action.name, keys: action.keys ?? [] });
+        } else {
+          await post("/api/patterns/from-screen", { name: action.name, keys: action.keys ?? [] });
+          await post("/api/watch/start");
+        }
+        await loadIssuesTab();
+      },
+    };
+  }
+  if (action.type === "run") {
     const which = action.path ?? t("the spec in the editor");
     const until = action.stop_on_failure ? t(" (stop at the first failure)") : "";
-    card.append(el("div", { class: "what", text: action.repeat > 1 ? t("Run {spec} {n} times{until}", { spec: which, n: action.repeat, until }) : t("Run {spec}", { spec: which }) }));
-    confirm(t("Run"), async () => {
-      const body = { repeat: action.repeat, stop_on_failure: action.stop_on_failure };
-      if (action.path) body.path = action.path;
-      else body.text = $("#spec-text").value;
-      await post("/api/run", body);
-      selectTab($("#tab-run"));
-    });
-  } else if (action.type === "request") {
-    card.append(el("div", { class: "what", text: t("TVPilot cannot do this yet: {summary}", { summary: action.summary }) }));
-    if (action.detail) card.append(el("p", { class: "muted small", text: action.detail }));
-    confirm(t("Save as a feature request"), async () => {
-      await post("/api/requests", { summary: action.summary, detail: action.detail, asked: chatAsked });
-      await loadRequests();
-      selectTab($("#tab-requests"));
-    });
-  } else if (action.type === "spec") {
-    const current = $("#spec-text").value;
-    card.append(el("div", { class: "what", text: action.summary }));
-    const before = action.before ?? current;
-    card.append(before.trim() ? diffBlock(before, action.yaml) : el("pre", { class: "diff", text: action.yaml }));
-    confirm(t("Apply to editor"), async () => {
-      $("#spec-text").value = action.yaml;
-      if (!current.trim()) state.specPath = null; // a new spec: Save asks for a name
-      selectTab($("#tab-run"));
-      render();
-    });
+    return {
+      what: action.repeat > 1 ? t("Run {spec} {n} times{until}", { spec: which, n: action.repeat, until }) : t("Run {spec}", { spec: which }),
+      extras,
+      label: t("Run"),
+      run: async () => {
+        const body = { repeat: action.repeat, stop_on_failure: action.stop_on_failure };
+        if (action.path) body.path = action.path;
+        else body.text = $("#spec-text").value;
+        const started = await post("/api/run", body);
+        selectTab($("#tab-run"));
+        return started.job;
+      },
+    };
   }
-  card.append(buttons);
+  if (action.type === "request") {
+    if (action.detail) extras.push(el("p", { class: "muted small", text: action.detail }));
+    return {
+      what: t("TVPilot cannot do this yet: {summary}", { summary: action.summary }),
+      extras,
+      label: t("Save as a feature request"),
+      run: async () => {
+        await post("/api/requests", { summary: action.summary, detail: action.detail, asked: chatAsked });
+        await loadRequests();
+        selectTab($("#tab-requests"));
+      },
+    };
+  }
+  if (action.type === "spec") {
+    const current = $("#spec-text").value;
+    const before = action.before ?? current;
+    extras.push(before.trim() ? diffBlock(before, action.yaml) : el("pre", { class: "diff", text: action.yaml }));
+    return {
+      what: action.summary,
+      extras,
+      label: t("Apply to editor"),
+      run: async () => {
+        $("#spec-text").value = action.yaml;
+        if (!current.trim()) state.specPath = null; // a new spec: Save asks for a name
+        selectTab($("#tab-run"));
+        render();
+      },
+    };
+  }
+  if (action.type === "steps") {
+    const plans = action.actions.map(actionPlan);
+    const list = el("ol", { class: "steps" }, ...plans.map((plan) => el("li", { text: plan.what }, ...plan.extras)));
+    return {
+      what: t("Do these in order:"),
+      extras: [list],
+      label: t("Run all"),
+      run: async () => {
+        // A step that fails does not stop the rest: "play a live channel, then watch for a
+        // frozen screen" should still watch when the agent could not find the channel. Only
+        // the Stop button ends the sequence.
+        const items = [...list.children];
+        const failed = [];
+        for (const [index, plan] of plans.entries()) {
+          items[index].className = "active";
+          let status = "passed";
+          try {
+            const job = await plan.run();
+            const started = job && typeof job.id === "number" && job.status ? job : null; // a background job, not a plain reply
+            // An app shows a splash screen first; the next step should see the app itself.
+            if (action.actions[index].type === "launch") await new Promise((resolve) => setTimeout(resolve, 4000));
+            if (started) status = await jobOutcome(started.id);
+          } catch (error) {
+            status = "error";
+            items[index].title = error.message;
+          }
+          items[index].className = status === "passed" ? "passed" : "failed";
+          if (status === "stopped") throw new Error(t("Stopped at step {n}; the rest was not done.", { n: index + 1 }));
+          if (status !== "passed") failed.push(t("step {n}: {status}", { n: index + 1, status: t(status) }));
+        }
+        if (failed.length) toast(t("Done, but not every step passed ({failed}).", { failed: failed.join(", ") }));
+      },
+    };
+  }
+  return null;
+}
+
+// Wait for a background job to end; its status: passed, failed, stopped, or error.
+async function jobOutcome(id) {
+  for (;;) {
+    const status = await api("/api/status");
+    if (!status.job || status.job.id !== id) return "error";
+    if (status.job.status !== "running") return status.job.status;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+}
+
+function actionCard(action) {
+  const card = el("div", { class: "action-card" });
+  const plan = actionPlan(action);
+  if (!plan) return card;
+  const buttons = el("div", { class: "buttons" });
+  const button = el("button", { class: "btn primary small", type: "button", text: plan.label });
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      await plan.run();
+      buttons.replaceWith(el("div", { class: "done", text: t("Done.") }));
+    } catch (error) {
+      button.disabled = false;
+      toast(error.message);
+    }
+  });
+  buttons.append(button);
+  card.append(el("div", { class: "what", text: plan.what }), ...plan.extras, buttons);
   return card;
 }
 

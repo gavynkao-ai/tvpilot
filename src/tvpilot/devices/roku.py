@@ -14,7 +14,7 @@ from xml.etree import ElementTree as ET
 
 import httpx
 
-from tvpilot.devices.base import App, DeviceError, DeviceInfo
+from tvpilot.devices.base import App, DeviceError, DeviceInfo, Playback
 from tvpilot.devices.keys import LITERAL_PREFIX, literal_keys, normalize_key
 
 ECP_PORT = 8060
@@ -147,6 +147,17 @@ class RokuDevice:
 
     def launch(self, app_id: str) -> None:
         self._request("POST", f"/launch/{quote(app_id, safe='')}")
+
+    def playback(self) -> Playback:
+        """The media player's state, and whether the stream is live."""
+        root = self._get_xml("/query/media-player")
+        live = (root.findtext("is_live") or "").strip().lower()
+        plugin = root.find("plugin")
+        return Playback(
+            state=root.get("state", "none"),
+            live={"true": True, "false": False}.get(live),
+            app=plugin.get("name", "") if plugin is not None else "",
+        )
 
     def _get_xml(self, path: str) -> ET.Element:
         response = self._request("GET", path)

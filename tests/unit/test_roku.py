@@ -2,6 +2,7 @@ import httpx
 import pytest
 
 from tvpilot.devices import App, DeviceError, RokuDevice
+from tvpilot.devices.base import Playback
 from tvpilot.devices.simulator import Screen, SimulatedTV
 
 
@@ -123,3 +124,26 @@ def test_invalid_xml() -> None:
         pytest.raises(DeviceError, match="invalid XML"),
     ):
         device.apps()
+
+
+def test_playback_on_the_simulator(roku: RokuDevice) -> None:
+    assert roku.playback() == Playback("none")
+    roku.launch("1001")
+    assert roku.playback() == Playback("pause", live=False, app="StreamFlix")
+    roku.press("Play")
+    assert roku.playback().state == "play"
+
+
+def test_playback_of_a_live_stream() -> None:
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8" ?><player state="play" error="false">'
+        '<plugin id="41468" name="Tubi - Free Movies &amp; TV" bandwidth="1 bps" />'
+        '<is_live blocked="false">true</is_live></player>'
+    )
+
+    def media_player(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/query/media-player"
+        return httpx.Response(200, text=xml)
+
+    with _device_with(httpx.MockTransport(media_player)) as device:
+        assert device.playback() == Playback("play", live=True, app="Tubi - Free Movies & TV")

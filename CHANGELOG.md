@@ -7,6 +7,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Several things in one chat message: "open Tubi, play a live channel, and report it if the
+  picture freezes for 10 minutes" becomes one proposal of steps (launch, goal, watch), run in
+  order after one confirmation. A step that fails does not stop the rest (the watching still
+  starts when the agent could not reach its goal); Stop does.
+- The agent can open an app its goal names ("... in Tubi") directly, with a `launch` action,
+  instead of looking for its tile. Apps the goal does not name are not offered.
+- `RokuDevice.playback()` reads the media player (`/query/media-player`): play or pause, and
+  whether the stream is live. The simulator answers it too. When the agent reports a goal about
+  live video done, TVPilot asks the TV, and sends it back if nothing is playing or the video is
+  on demand.
 - Attach images and videos to a chat message (📎, paste, or drop). The model sees them (a few
   distinct frames of a video). It can propose watching for one: a pattern made from the file
   that presses keys the moment it appears (for example Play to pause), then saves the screen and
@@ -34,6 +44,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   *Model settings*, which now has a menu and a **Test** button for each model, or with
   `TVPILOT_LLM_TEXT_MODEL` and `TVPILOT_LLM_VISION_MODEL`. `TVPILOT_LLM_MODEL` and settings
   saved by earlier versions still work and set both.
+
+### Changed
+
+- The agent notices when a screen it saw before comes back (for example Home → For You →
+  Back → Home), tells the model what it did there, and asks once more when the model repeats it.
+  Small local models no longer go in circles until the step limit.
+- The agent may not give up before it has tried a few keys: a `fail` on the first screen that
+  does not show the goal yet is sent back once, and a `fail` needs a reason.
 
 ### Fixed
 

@@ -373,6 +373,9 @@ confirm it. Nothing happens before you confirm. It can:
   it, presses the keys the moment it appears, and saves the screen and the log, including what
   happened after the keys. It also works with the screen showing now;
 - **watch for a frozen screen**: "report it if the screen does not change for 30 minutes";
+- **several of these at once**: "open Tubi, play a live channel, and report it if the picture
+  does not change for 10 minutes" is one proposal of steps, run in order after one confirmation;
+  a step that fails does not stop the rest (it still starts watching), only Stop does;
 - save what it cannot do yet as a **feature request** (see below).
 
 Loop runs also work from the CLI: `tvpilot run spec.yaml --repeat 50 --stop-on-failure`. The

@@ -1,5 +1,6 @@
 """What the model may answer, and how replies are parsed and validated."""
 
+from collections.abc import Sequence
 from typing import Any, Literal, Self, TypeVar
 
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
@@ -43,9 +44,10 @@ class AgentAction(BaseModel):
     # them is still usable; the action and keys are what get checked.
     observation: str = ""
     reasoning: str = ""
-    action: Literal["press", "wait", "done", "fail"]
+    action: Literal["press", "wait", "launch", "done", "fail"]
     keys: list[str] = []
     seconds: float = 0.0
+    app: str = ""  # with "launch": the app's name, from the list in the prompt
 
     @model_validator(mode="after")
     def _check_arguments(self) -> Self:
@@ -61,6 +63,16 @@ class AgentAction(BaseModel):
             self.keys = keys[:MAX_KEYS_PER_TURN]
         elif self.action == "wait" and not 0 < self.seconds <= MAX_WAIT_SECONDS:
             raise ValueError(f"'wait' needs seconds between 0 and {MAX_WAIT_SECONDS:g}")
+        elif self.action == "fail" and not (self.reasoning.strip() or self.observation.strip()):
+            # Small models give up on a splash screen without a word: make them say why.
+            raise ValueError(
+                "'fail' needs the reason in \"reasoning\"; if the screen is loading or shows "
+                'an app\'s logo, answer "wait" instead'
+            )
+        elif self.action == "launch":
+            self.app = " ".join(self.app.split())
+            if not self.app:
+                raise ValueError("'launch' needs the app's name in \"app\"")
         return self
 
     def summary(self) -> str:
@@ -68,6 +80,8 @@ class AgentAction(BaseModel):
             return "press " + ", ".join(self.keys)
         if self.action == "wait":
             return f"wait {self.seconds:g}s"
+        if self.action == "launch":
+            return f"launch {self.app}"
         return self.action
 
 
@@ -95,6 +109,17 @@ ACTION_SCHEMA: dict[str, Any] = {
     },
     "required": ["observation", "reasoning", "action"],
 }
+
+
+def action_schema(apps: Sequence[str] = ()) -> dict[str, Any]:
+    """The action schema; with the TV's app names, "launch" opens one of them directly."""
+    if not apps:
+        return ACTION_SCHEMA
+    properties = dict(ACTION_SCHEMA["properties"])
+    properties["action"] = {"type": "string", "enum": ["press", "wait", "launch", "done", "fail"]}
+    properties["app"] = {"type": "string", "enum": list(apps)}
+    return {**ACTION_SCHEMA, "properties": properties}
+
 
 VERDICT_SCHEMA: dict[str, Any] = {
     "type": "object",

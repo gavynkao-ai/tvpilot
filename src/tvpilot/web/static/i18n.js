@@ -72,6 +72,15 @@ const ZH = {
   Press: "按下",
   "Apply to editor": "套用到編輯器",
   "Done.": "完成。",
+  "Do these in order:": "依序執行：",
+  "Run all": "全部執行",
+  "Stopped at step {n}; the rest was not done.": "在第 {n} 步停止，後面的步驟沒有執行。",
+  "step {n}: {status}": "第 {n} 步：{status}",
+  "Done, but not every step passed ({failed}).": "已全部執行，但有步驟沒通過（{failed}）。",
+  "passed": "通過",
+  "failed": "失敗",
+  "stopped": "已停止",
+  "error": "錯誤",
 
   // run and goal
   "Spec file": "規格檔",
