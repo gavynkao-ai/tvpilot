@@ -84,6 +84,43 @@ def test_spec_action_is_validated_and_dumped() -> None:
     assert answer.action["yaml"].startswith("name: Movie\nsteps:\n- press: Home\n")
 
 
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [
+        ({"launch": "Tubi"}, {"type": "launch", "app": "Tubi"}),
+        ({"press": "Home"}, {"type": "press", "keys": ["Home"]}),
+        ({"press": ["Down", "ok"]}, {"type": "press", "keys": ["Down", "Select"]}),
+        (
+            {"goal": "Play a live show"},
+            {"type": "goal", "goal": "Play a live show", "max_steps": 15},
+        ),
+    ],
+)
+def test_shorthand_actions_are_expanded(action: dict[str, Any], expected: dict[str, Any]) -> None:
+    """Small local models write {"launch": "Tubi"}: it means the same, and is still checked."""
+    answer = ChatSession().ask(ScriptedModel([{"reply": "OK.", "action": action}]), "do it")
+    assert answer.action == expected
+
+
+def test_shorthand_actions_are_still_validated() -> None:
+    model = ScriptedModel([{"reply": "Off.", "action": {"press": "PowerOff"}}] * 2)
+    answer = ChatSession().ask(model, "turn it off")
+    assert answer.action is None
+    assert "keys not allowed: PowerOff" in answer.text
+
+
+def test_an_action_without_a_type_is_asked_again() -> None:
+    model = ScriptedModel(
+        [
+            {"reply": "Hm.", "action": {"what": "x"}},
+            reply("Pressing Home.", type="press", keys=["Home"]),
+        ]
+    )
+    answer = ChatSession().ask(model, "go home")
+    assert answer.action == {"type": "press", "keys": ["Home"]}
+    assert 'the action needs a "type"' in model.calls[1].prompt
+
+
 def test_spec_action_can_be_json_in_the_reply_text() -> None:
     spec_text = """I will add this:
 ```json

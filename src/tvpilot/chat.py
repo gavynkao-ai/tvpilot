@@ -265,10 +265,11 @@ def _ask(model: VisionModel, prompt: str, images: Sequence[bytes]) -> ChatReply:
 
 def _validate_action(raw: Any, *, reply: str = "") -> dict[str, Any] | None:
     """Check a proposed action and put it in a canonical form. Raises ValueError or SpecError."""
-    if raw is None or (isinstance(raw, dict) and raw.get("type") in (None, "none")):
+    if raw is None or raw == {} or (isinstance(raw, dict) and raw.get("type") == "none"):
         return None
     if not isinstance(raw, dict):
         raise ValueError("action must be an object")
+    raw = _expand_shorthand(raw)
     kind = raw.get("type")
     if kind == "launch":
         app = str(raw.get("app") or "").strip()
@@ -296,6 +297,30 @@ def _validate_action(raw: Any, *, reply: str = "") -> dict[str, Any] | None:
         summary = str(raw.get("summary") or "").strip() or spec.name
         return {"type": "spec", "summary": summary, "name": spec.name, "yaml": dump_spec(spec)}
     raise ValueError(f"unknown action type {kind!r}")
+
+
+# Where a shorthand action's value goes: {"launch": "Tubi"} means {"type": "launch", "app": ...}.
+_SHORTHAND_FIELDS = {"launch": "app", "press": "keys", "goal": "goal", "spec": "spec"}
+
+
+def _expand_shorthand(raw: dict[str, Any]) -> dict[str, Any]:
+    """Small models write {"launch": "Tubi"} or {"press": "Home"} for an action. Turn that into
+    the canonical form, which is then validated like any other; anything else without a type
+    is an error, so the model is asked again instead of the action being dropped silently."""
+    if "type" in raw:
+        return raw
+    named = [kind for kind in _SHORTHAND_FIELDS if kind in raw]
+    if len(named) != 1:
+        raise ValueError('the action needs a "type": none, launch, goal, press, or spec')
+    kind = named[0]
+    value = raw[kind]
+    if kind == "press" and isinstance(value, str):
+        value = [value]
+    return {
+        **{k: v for k, v in raw.items() if k != kind},
+        "type": kind,
+        _SHORTHAND_FIELDS[kind]: value,
+    }
 
 
 def _spec_from_action(raw: dict[str, Any], reply: str) -> TestSpec:

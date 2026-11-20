@@ -16,7 +16,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - The chat proposes actions more reliably. A reply that leaves out the action is asked for once
-  more. A spec the model wrote into its reply text instead of the action is still found and
+  more. A shorthand action such as `{"launch": "Tubi"}`, which small local models write, is
+  understood and validated; an action without a type is asked for again instead of dropped. A spec the model wrote into its reply text instead of the action is still found and
   validated.
 - Web UI: two camera scans at the same moment no longer open cameras concurrently, which could
   crash the capture backends on Windows.
