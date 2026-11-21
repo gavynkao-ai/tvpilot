@@ -17,7 +17,7 @@ from tvpilot.generate.llm import SPEC_SCHEMA, apply_waits
 from tvpilot.llm import ScriptedModel
 from tvpilot.record import FrameRecord, KeyEvent, Recorder, Recording
 from tvpilot.spec import dump_spec, load_spec, parse_spec
-from tvpilot.spec.models import PressStep, TypeStep, WaitStep
+from tvpilot.spec.models import ACTIONS, PressStep, TypeStep, WaitStep
 
 
 def events(*items: tuple[float, str]) -> list[KeyEvent]:
@@ -284,16 +284,7 @@ def test_wait_inside_a_grouped_step_goes_after_it() -> None:
 
 def test_spec_schema_offers_one_form_per_step_type() -> None:
     """Each step form lists only its own fields, so a constrained model cannot mix actions."""
-    actions = {
-        "press",
-        "wait",
-        "type",
-        "launch",
-        "assert_app",
-        "goal",
-        "assert_screen",
-        "assert_playing",
-    }
+    actions = set(ACTIONS)
     forms = SPEC_SCHEMA["properties"]["steps"]["items"]["anyOf"]
     assert {form["required"][0] for form in forms} == actions
     for form in forms:

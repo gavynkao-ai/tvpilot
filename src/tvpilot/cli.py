@@ -58,6 +58,7 @@ from tvpilot.logs import (
 )
 from tvpilot.logs.commands import checked
 from tvpilot.logs.terminal import hexdump
+from tvpilot.menus import MenuError, MenuStore
 from tvpilot.record import Recorder, Recording, RecordingError, import_video
 from tvpilot.record.interactive import HELP, run_session
 from tvpilot.report import write_report
@@ -70,7 +71,7 @@ from tvpilot.spec import (
     dump_spec,
     load_spec,
 )
-from tvpilot.spec.models import GoalStep
+from tvpilot.spec.models import GoalStep, GotoStep, LaunchStep, ScanMenusStep
 from tvpilot.spec.rounds import run_rounds
 from tvpilot.spec.runner import SETTLE_QUIET, SIM_SETTLE_QUIET
 from tvpilot.video import (
@@ -305,6 +306,22 @@ def _print_retry(delay: float, reason: str) -> None:
     typer.secho(f"          … waiting {delay:.0f}s to retry ({reason})", fg=typer.colors.YELLOW)
 
 
+def _spec_model(
+    spec: TestSpec, model_name: str | None, *, scan_new_apps: bool
+) -> OpenAICompatModel | None:
+    """The vision model the spec needs, or may use: a launch of a new app scans its menus."""
+    model = None
+    if spec.needs_vision:
+        model = load_model(model=model_name)
+        if model is None:
+            raise _fail(f"this spec has AI steps: {SETUP_HINT}", EXIT_USAGE)
+    elif scan_new_apps and any(isinstance(step, LaunchStep) for step in spec.steps):
+        model = load_model(model=model_name)  # optional
+    if model is not None:
+        model.on_retry = _print_retry
+    return model
+
+
 def _execute(
     spec: TestSpec,
     device: str,
@@ -315,34 +332,36 @@ def _execute(
     *,
     rounds: int = 1,
     stop_on_failure: bool = False,
+    data_dir: Path | None = None,
+    scan_new_apps: bool = True,
 ) -> None:
-    model = None
-    if spec.needs_vision:
-        model = load_model(model=model_name)
-        if model is None:
-            raise _fail(f"this spec has AI steps: {SETUP_HINT}", EXIT_USAGE)
-        model.on_retry = _print_retry
+    menus = _menu_store(data_dir)
+    model = _spec_model(spec, model_name, scan_new_apps=scan_new_apps)
 
     try:
         with _open_session(device, screen, logs) as session:
             _wait_for_logs(session.logs)
             agent = None
-            if model is not None:
+            if model is not None and (spec.needs_vision or session.screen is not None):
                 if session.screen is None:
                     raise _fail(
                         "AI steps need to see the screen: use --device sim, or --screen with a "
                         "capture card index or a screenshot URL",
                         EXIT_USAGE,
                     )
-                agent = VisionAgent(session.device, session.screen, model, on_turn=_print_turn)
+                agent = VisionAgent(
+                    session.device, session.screen, model, on_turn=_print_turn, menus=menus
+                )
             typer.secho(spec.name, bold=True)
             runner = Runner(
                 session.device,
                 agent=agent,
                 screen=session.screen,
                 logs=session.logs,
+                menus=menus,
                 on_step=_print_step,
                 settle_quiet=SIM_SETTLE_QUIET if session.tv else SETTLE_QUIET,
+                scan_new_apps=scan_new_apps,
             )
 
             def next_round(number: int, total: int) -> None:
@@ -394,6 +413,13 @@ def run(
     stop_on_failure: Annotated[
         bool, typer.Option("--stop-on-failure", help="With --repeat: stop at the first failure.")
     ] = False,
+    scan_new_apps: Annotated[
+        bool,
+        typer.Option(
+            "--scan-new-apps/--no-scan-new-apps",
+            help="With a model: a launch of an app with no remembered menus scans them first.",
+        ),
+    ] = True,
 ) -> None:
     """Run a test spec, once or --repeat times."""
     try:
@@ -411,6 +437,7 @@ def run(
         log or (),
         rounds=repeat,
         stop_on_failure=stop_on_failure,
+        scan_new_apps=scan_new_apps,
     )
 
 
@@ -698,6 +725,7 @@ def _serve(
                 growth=Growth(data_dir or default_data_dir()),
                 attachments=Attachments((data_dir or default_data_dir()) / "attachments"),
                 commands=CommandStore((data_dir or default_data_dir()) / COMMANDS_FILE),
+                menus=_menu_store(data_dir),
                 connection=Connection(
                     simulator=session.tv,
                     sim_device=session.device if session.tv else None,
@@ -1100,6 +1128,88 @@ def requests_discard(request_id: str, data_dir: DataDirOption = None) -> None:
     """Drop a coding agent's change; the request is open again."""
     _request_call(lambda: _growth(data_dir).implementer.discard(request_id))
     typer.echo(f"Discarded the change for request {request_id}.")
+
+
+menus_app = typer.Typer(
+    help="App menus: scan an app's menus once, then go to an item with every key checked.",
+    no_args_is_help=True,
+)
+app.add_typer(menus_app, name="menus")
+
+
+def _menu_store(data_dir: Path | None) -> MenuStore:
+    return MenuStore((data_dir or default_data_dir()) / "menus")
+
+
+@menus_app.command("list")
+def menus_list(data_dir: DataDirOption = None) -> None:
+    """List the apps whose menus are remembered, with their items."""
+    found = _menu_store(data_dir).all()
+    if not found:
+        typer.echo("No menus remembered yet: scan an app with tvpilot menus scan APP")
+    for menus in found:
+        typer.secho(f"{menus.app_name} ({menus.app_id})", bold=True)
+        for menu in menus.menus:
+            typer.echo(f"  {menu.side}: " + ", ".join(menu.items))
+
+
+@menus_app.command("scan")
+def menus_scan(
+    app_name: Annotated[str, typer.Argument(metavar="APP", help="The app, by name or ID.")],
+    device: DeviceOption,
+    screen: ScreenOption = None,
+    model: ModelOption = None,
+    report: ReportOption = None,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Open an app and remember the items of its menus along the top and the left."""
+    spec = TestSpec(name=f"Scan {app_name}", steps=[ScanMenusStep(scan_menus=app_name)])
+    _execute(spec, device, screen, model, report, data_dir=data_dir)
+
+
+@menus_app.command("goto")
+def menus_goto(
+    item: Annotated[str, typer.Argument(help="The menu item, e.g. 'Live Right Now'.")],
+    device: DeviceOption,
+    app_name: Annotated[
+        str | None, typer.Option("--app", help="Open this app first (default: the one in front).")
+    ] = None,
+    select: Annotated[
+        bool, typer.Option("--select/--no-select", help="Open the item and check it opened.")
+    ] = True,
+    screen: ScreenOption = None,
+    model: ModelOption = None,
+    report: ReportOption = None,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Walk to a menu item, checking the screen after every key (scans the app first if
+    its menus are not remembered)."""
+    step = GotoStep(goto=item, app=app_name, select=select)
+    _execute(
+        TestSpec(name=step.describe(), steps=[step]),
+        device,
+        screen,
+        model,
+        report,
+        data_dir=data_dir,
+    )
+
+
+@menus_app.command("forget")
+def menus_forget(
+    app_name: Annotated[str, typer.Argument(metavar="APP", help="The app, by name or ID.")],
+    data_dir: DataDirOption = None,
+) -> None:
+    """Forget an app's menus (they are scanned again when needed)."""
+    store = _menu_store(data_dir)
+    found = store.find(app_name)
+    if found is None:
+        raise _fail(f"no menus remembered for {app_name!r}")
+    try:
+        store.delete(found.app_id)
+    except MenuError as e:
+        raise _fail(str(e)) from e
+    typer.echo(f"Forgot the menus of {found.app_name}")
 
 
 triggers_app = typer.Typer(

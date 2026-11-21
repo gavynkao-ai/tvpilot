@@ -19,6 +19,7 @@ from tvpilot.agent.actions import (
 from tvpilot.agent.prompts import CHECK_SYSTEM, check_prompt, navigate_prompt, navigate_system
 from tvpilot.devices.base import App, DeviceError, PlaybackDevice, TVDevice, resolve_app
 from tvpilot.llm.base import LLMError, Usage, VisionModel
+from tvpilot.menus.store import MenuError, MenuStore
 from tvpilot.video.frames import (
     CHANGE_THRESHOLD,
     FrameSource,
@@ -99,6 +100,7 @@ class _Navigation:
     seen: list[tuple[int, Image.Image, str]] = field(default_factory=list)
     apps: list[App] = field(default_factory=list)  # the TV's apps, for the launch action
     tries: int = 0  # turns that pressed keys or launched an app
+    known: str = ""  # the remembered menus of the apps the goal names
 
 
 def named_apps(goal: str, apps: Sequence[App]) -> list[App]:
@@ -161,6 +163,7 @@ class VisionAgent:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,  # stamps turns, to line them up with logs
+        menus: MenuStore | None = None,  # remembered app menus, shown to the model as a map
     ) -> None:
         self.device = device
         self.screen = screen
@@ -171,12 +174,14 @@ class VisionAgent:
         self._sleep = sleep
         self._clock = clock
         self._wall_clock = wall_clock
+        self.menus = menus
 
     def achieve(self, goal: str, *, max_steps: int | None = None) -> AgentResult:
         """Navigate until the model reports the goal is visible, or a limit is hit."""
         limit = max_steps or self.settings.max_steps
         result = AgentResult(goal, success=False, message="")
         state = _Navigation(apps=named_apps(goal, self._apps()))
+        state.known = self._known_menus(state.apps)
         for index in range(1, limit + 1):
             outcome = self._turn(goal, index, limit, result, state)
             if outcome is not None:
@@ -192,10 +197,10 @@ class VisionAgent:
         if self._should_stop():
             return False, "stopped"
         started = self._clock()
-        frame = self._stable_frame(state.previous if state.pressed_last else None)
+        frame = self.stable_frame(state.previous if state.pressed_last else None)
         seen_at = self._wall_clock()
         current = signature(frame)
-        notes: list[str] = []
+        notes: list[str] = [state.known] if state.known else []
         if (
             state.pressed_last
             and state.previous is not None
@@ -227,7 +232,7 @@ class VisionAgent:
         refused = self._refuse_done(goal) if action.action == "done" else ""
         if refused:
             notes.append(f"Not done: {refused}")
-        self._add_turn(
+        self.report_turn(
             result,
             AgentTurn(
                 index=index,
@@ -278,6 +283,25 @@ class VisionAgent:
             )
         return ""
 
+    def _known_menus(self, apps: Sequence[App]) -> str:
+        """A map of the menus remembered for these apps (see ``tvpilot.menus``), or ``""``."""
+        if self.menus is None:
+            return ""
+        found = []
+        for app in apps:
+            try:
+                menus = self.menus.get(app.id)
+            except MenuError:  # an ID that cannot be a file name, or a damaged file
+                continue
+            if menus is not None and menus.menus:  # none: scanned, but it had no menus
+                found.append(menus.describe())
+        if not found:
+            return ""
+        return (
+            "Menus remembered from a scan (names and order; the focus may start anywhere): "
+            + " | ".join(found)
+        )
+
     def _apps(self) -> list[App]:
         """The TV's apps, or none when the device cannot list them (then no launch action)."""
         try:
@@ -301,7 +325,7 @@ class VisionAgent:
                 except DeviceError as e:
                     raise ValueError(f"{e}; launch one of: {', '.join(names)}") from e
 
-        action, usage = self._ask(system, prompt, image, schema, AgentAction, check=check)
+        action, usage = self.ask(system, prompt, image, schema, AgentAction, check=check)
         again = ""
         if action.action in ("press", "launch") and action.summary() in avoid:
             again = (
@@ -317,7 +341,7 @@ class VisionAgent:
             )
         if again:
             prompt += f"\n\n{again}"
-            action, more = self._ask(system, prompt, image, schema, AgentAction, check=check)
+            action, more = self.ask(system, prompt, image, schema, AgentAction, check=check)
             usage += more
         return action, usage
 
@@ -337,15 +361,15 @@ class VisionAgent:
         s = self.settings
         result = AgentResult(statement, success=False, message="")
         started = self._clock()
-        image = encode_jpeg(self._stable_frame(), max_width=s.image_width, quality=s.jpeg_quality)
+        image = encode_jpeg(self.stable_frame(), max_width=s.image_width, quality=s.jpeg_quality)
         seen_at = self._wall_clock()
         try:
-            verdict, usage = self._ask(
+            verdict, usage = self.ask(
                 CHECK_SYSTEM, check_prompt(statement), image, VERDICT_SCHEMA, Verdict
             )
         except LLMError as e:
             return self._finish(result, False, f"model error: {e}")
-        self._add_turn(
+        self.report_turn(
             result,
             AgentTurn(
                 index=1,
@@ -360,7 +384,7 @@ class VisionAgent:
         )
         return self._finish(result, verdict.passed, verdict.reason)
 
-    def _stable_frame(self, before: Image.Image | None = None) -> Image.Image:
+    def stable_frame(self, before: Image.Image | None = None) -> Image.Image:
         """The screen once it stops changing; ``before`` is the signature it had before a key."""
         s = self.settings
         return wait_for_stable(
@@ -373,25 +397,26 @@ class VisionAgent:
             clock=self._clock,
         )
 
-    def _ask(
+    def ask(
         self,
         system: str,
         prompt: str,
-        image: bytes,
+        image: bytes | Sequence[bytes],
         schema: dict[str, object],
         kind: type[T],
         *,
         check: Callable[[T], None] | None = None,
     ) -> tuple[T, Usage]:
-        """Ask once; on an invalid reply (bad JSON, or ``check`` raised ValueError), ask again
-        with the error. Raises LLMError."""
+        """Ask once about one image (or several); on an invalid reply (bad JSON, or ``check``
+        raised ValueError), ask again with the error. Raises LLMError."""
+        images = [image] if isinstance(image, bytes) else list(image)
         usage = Usage()
         error = ""
         for _ in range(2):
             completion = self.model.complete(
                 system,
                 prompt,
-                [image],
+                images,
                 json_schema=schema,
                 max_tokens=self.settings.max_output_tokens,
             )
@@ -408,7 +433,14 @@ class VisionAgent:
                 )
         raise LLMError(f"invalid reply twice: {error}")
 
-    def _add_turn(self, result: AgentResult, turn: AgentTurn) -> None:
+    def sleep(self, seconds: float) -> None:
+        self._sleep(seconds)
+
+    def stopping(self) -> bool:
+        """Whether a stop was asked for."""
+        return self._should_stop()
+
+    def report_turn(self, result: AgentResult, turn: AgentTurn) -> None:
         result.turns.append(turn)
         if self._on_turn:
             self._on_turn(turn)

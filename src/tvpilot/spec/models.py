@@ -14,6 +14,9 @@ optional settings for that action::
       - goal: Open Settings > Display > Picture mode   # vision agent
       - assert_screen: Picture mode options are listed  # vision check
       - assert_playing: true   # video is moving (watches the screen; no model)
+      - scan_menus: Tubi       # remember the app's menu items (vision)
+      - goto: Live Right Now   # walk to a remembered menu item, checking each key (vision)
+        app: Tubi
 
 A spec can also fail on debug log lines (``tvpilot run --log ...``)::
 
@@ -151,6 +154,33 @@ class AssertPlayingStep(_Step):
         return "assert video is " + ("playing" if self.assert_playing else "paused or still")
 
 
+class ScanMenusStep(_Step):
+    """Open an app and remember the items of its menus along the top and the left."""
+
+    action: ClassVar[str] = "scan_menus"
+    scan_menus: str = Field(min_length=1, max_length=100, description="The app, by name or ID.")
+
+    def describe(self) -> str:
+        return f"scan the menus of {self.scan_menus}"
+
+
+class GotoStep(_Step):
+    """Walk the focus to a remembered menu item, checking the screen after every key, and open
+    it. The app's menus are scanned first if they are not remembered yet."""
+
+    action: ClassVar[str] = "goto"
+    goto: str = Field(min_length=1, max_length=80, description="The menu item's name.")
+    app: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Opened first unless it is in front; default: the app in front.",
+    )
+    select: bool = Field(default=True, description="Press Select on it and check it opened.")
+
+    def describe(self) -> str:
+        return f"go to {self.goto}" + (f" in {self.app}" if self.app else "")
+
+
 STEP_TYPES: tuple[type[_Step], ...] = (
     PressStep,
     WaitStep,
@@ -160,8 +190,10 @@ STEP_TYPES: tuple[type[_Step], ...] = (
     GoalStep,
     AssertScreenStep,
     AssertPlayingStep,
+    ScanMenusStep,
+    GotoStep,
 )
-VISION_STEP_TYPES = (GoalStep, AssertScreenStep)
+VISION_STEP_TYPES = (GoalStep, AssertScreenStep, ScanMenusStep, GotoStep)
 ACTIONS = tuple(step.action for step in STEP_TYPES)
 
 
@@ -183,7 +215,9 @@ Step = Annotated[
     | Annotated[AssertAppStep, Tag("assert_app")]
     | Annotated[GoalStep, Tag("goal")]
     | Annotated[AssertScreenStep, Tag("assert_screen")]
-    | Annotated[AssertPlayingStep, Tag("assert_playing")],
+    | Annotated[AssertPlayingStep, Tag("assert_playing")]
+    | Annotated[ScanMenusStep, Tag("scan_menus")]
+    | Annotated[GotoStep, Tag("goto")],
     Discriminator(
         _step_action,
         custom_error_type="invalid_step",

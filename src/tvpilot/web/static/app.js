@@ -464,10 +464,17 @@ function diffBlock(before, after) {
 function actionPlan(action) {
   const extras = [];
   if (action.type === "launch") {
-    return { what: t("Open the app {app}", { app: action.app }), extras, label: t("Open app"), run: async () => { await post("/api/launch", { app: action.app }); } };
+    return { what: t("Open the app {app}", { app: action.app }), extras, label: t("Open app"), run: async () => (await post("/api/launch", { app: action.app })).job };
   }
   if (action.type === "goal") {
     return { what: t("Run the agent: {goal}", { goal: action.goal }), extras, label: t("Run goal"), run: async () => (await post("/api/goal", { text: action.goal, max_steps: action.max_steps })).job };
+  }
+  if (action.type === "goto") {
+    const what = action.app ? t("Go to {item} in {app}, checking every key", { item: action.item, app: action.app }) : t("Go to {item}, checking every key", { item: action.item });
+    return { what, extras, label: t("Go"), run: async () => (await post("/api/menus/goto", { item: action.item, app: action.app ?? null })).job };
+  }
+  if (action.type === "scan") {
+    return { what: t("Learn the menus of {app}", { app: action.app }), extras, label: t("Scan menus"), run: async () => (await post("/api/menus/scan", { app: action.app })).job };
   }
   if (action.type === "press") {
     return { what: t("Press {keys}", { keys: action.keys.join(", ") }), extras, label: t("Press"), run: async () => { await post("/api/press", { keys: action.keys }); } };

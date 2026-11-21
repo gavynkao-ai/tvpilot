@@ -167,6 +167,64 @@ your project, and the CLI uses it too. Environment variables and `.env` take pre
 > when the provider asks it to; if the provider asks for a long wait (a daily quota), the step fails
 > with that message instead.
 
+## App menus
+
+A small vision model is poor at planning a route through an app, but good at one narrow
+question: which menu item has the focus. TVPilot uses that to learn an app's menus once and then
+walk to any item with every key checked:
+
+```bash
+uv run tvpilot menus scan Tubi -d 192.168.1.20 --screen 0     # learn the menus
+uv run tvpilot menus goto "Live Right Now" --app Tubi -d 192.168.1.20 --screen 0
+uv run tvpilot menus list
+```
+
+A **scan** opens the app, leaves a page without menus (a resumed video, a show's page) with
+Back, finds the menu along the top (Up) and the one along the left, and walks each from its
+first item to its last, remembering the names in order (`menus/` in the data folder). It
+remembers names, not key paths: apps come back where they were left, so the walk starts from
+wherever the focus is.
+
+The first time TVPilot opens an app (a `launch` step, "open Tubi" in the chat, the app button in
+the web UI), it scans the app's menus before going on, when a vision model is set. An app with no
+menus (YouTube's sign-in screen) is remembered as having none, so it is not scanned on every
+launch; scan it again by hand once it has menus. `tvpilot run --no-scan-new-apps` turns this off.
+
+**Goto** finds the focus, presses the keys to the item together (it knows how far it is), and
+reads the focused item:
+
+- the item it should have reached: verified;
+- the same item as before: the keys were dropped, so they are pressed again; a second miss
+  means the item is not where it was;
+- another remembered item: some keys were dropped or counted twice; the rest of the way is
+  walked from there;
+- an unexpected answer is read a second time before it is acted on.
+
+When the menu no longer matches the remembered one (apps change their tabs during the day),
+goto scans it again once. A scan also remembers which page of the left menu has the top menu
+(Tubi: Home), and goto opens that page first to reach a top-menu item from elsewhere.
+
+After Select it checks that the item's page opened: the screen changed and the menu no longer
+has the item focused, or most of the screen outside the menu changed (a page that marks its own
+tab keeps the tab boxed). It looks again while the page loads. Each step is in the report with
+what was read and verified. A scan checks every key the same way.
+
+In a menu only that strip of the screen is read, and the model first lists every item that
+looks different and how, then picks the focus: menus also box the page you are on, and show
+only icons while closed. On 40 camera pictures of Tubi's menus this read all 40 right, against
+34 when asked for the focused item straight away. When the item read does not move with the
+keys, it was only the page's mark and the focus was elsewhere (on a show below): the focus is
+brought into the menu first.
+
+Known limits: pages with a second list of their own (Tubi's Categories, with its genre list next
+to the main menu) still confuse it, and an item at the very edge of a camera picture can be
+missed (Tubi's Search tab). An app that is not remembered yet is scanned
+the first time goto needs it.
+
+In a spec: `scan_menus: Tubi`, and `goto: Live Right Now` with optional `app:` and
+`select: false`. In the web chat: "go to Live Right Now in Tubi". The goal agent also gets the
+remembered menus of the app its goal names, as a map.
+
 ## Web UI
 
 ```bash
@@ -426,6 +484,9 @@ steps:
   - assert_screen: The picture mode is set to Movie                 # vision check
   - assert_playing: true      # video is moving; false = paused or frozen (needs a screen,
                               # no model: watches for motion for `seconds`, default 3)
+  - goto: Live Right Now      # walk to a remembered menu item, checking every key (vision)
+    app: Tubi                 # optional: opened first; `select: false` stops on the item
+  - scan_menus: Tubi          # learn an app's menus (goto does this itself when needed)
 ```
 
 Invalid specs fail fast with step-numbered errors:
@@ -455,6 +516,7 @@ error: my_test.yaml: invalid spec
 | `tvpilot requests list\|add\|implement\|diff\|merge\|discard` | Feature requests, and a coding agent that adds them |
 | `tvpilot watch -d DEVICE` | Watch the screen for known problems (and, with `--frozen-after MINUTES`, a frozen screen) and save issues |
 | `tvpilot patterns add\|list\|remove` | Manage the known-problem patterns |
+| `tvpilot menus scan\|goto\|list\|forget` | Learn an app's menus, and go to a menu item with every key checked |
 | `tvpilot sim [--port 8060]` | Run the simulated TV as a standalone server |
 
 ## Roadmap

@@ -13,13 +13,17 @@ from tvpilot.agent.loop import AgentResult, AgentTurn, VisionAgent
 from tvpilot.devices.base import App, DeviceError, TVDevice, resolve_app
 from tvpilot.llm.base import Usage
 from tvpilot.logs.session import LineKind, LogLine, LogSession
+from tvpilot.menus import MenuStore
+from tvpilot.menus.navigator import MenuNavigator
 from tvpilot.spec.models import (
     AssertAppStep,
     AssertPlayingStep,
     AssertScreenStep,
     GoalStep,
+    GotoStep,
     LaunchStep,
     PressStep,
+    ScanMenusStep,
     Step,
     TestSpec,
     TypeStep,
@@ -100,6 +104,9 @@ class Runner:
 
     With a ``screen``, a screenshot is kept after every step for reports. With an ``agent``,
     ``goal`` and ``assert_screen`` steps can run (and the agent's screen is used by default).
+    With ``menus`` (where app menus are remembered), ``scan_menus`` and ``goto`` steps can run,
+    and with an agent as well, a ``launch`` of an app whose menus are not remembered yet scans
+    them first (unless ``scan_new_apps`` is false); a scan that fails does not fail the launch.
     With ``logs``, each step keeps the log lines received while it ran, and fails if one of them
     matches the spec's ``fail_on_log`` patterns. With a screen, steps that send keys end once
     the screen has reacted and settled (at most ``settle_timeout`` seconds).
@@ -112,6 +119,7 @@ class Runner:
         agent: VisionAgent | None = None,
         screen: FrameSource | None = None,
         logs: Sequence[LogSession] = (),
+        menus: MenuStore | None = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,  # stamps steps, to line them up with logs
@@ -119,18 +127,21 @@ class Runner:
         should_stop: Callable[[], bool] = lambda: False,
         settle_timeout: float = SETTLE_TIMEOUT,
         settle_quiet: float = SETTLE_QUIET,
+        scan_new_apps: bool = True,
     ) -> None:
         self.device = device
         self.agent = agent
         self._should_stop = should_stop
         self.screen = screen or (agent.screen if agent else None)
         self.logs = tuple(logs)
+        self.menus = menus
         self._sleep = sleep
         self._clock = clock
         self._wall_clock = wall_clock
         self._on_step = on_step
         self.settle_timeout = settle_timeout
         self.settle_quiet = settle_quiet
+        self.scan_new_apps = scan_new_apps
 
     def run(self, spec: TestSpec) -> RunResult:
         result = RunResult(spec.name)
@@ -170,8 +181,8 @@ class Runner:
             except (DeviceError, FrameError) as e:
                 failed = True
                 status, message = StepStatus.FAILED, str(e)
-            else:
-                status, message = StepStatus.PASSED, ""
+            else:  # a launch's first scan may have failed without failing the launch
+                status, message = StepStatus.PASSED, "" if agent is None else agent.message
             elapsed = self._clock() - start
             logs = self._logs_since(cursors)
             match = _first_match(logs, patterns)
@@ -251,6 +262,8 @@ class Runner:
             self._sleep(step.wait)
         elif isinstance(step, LaunchStep):
             app = resolve_app(step.launch, self.device.apps())
+            if self._is_new(app):
+                return self._first_scan(app)
             self.device.launch(app.id)
         elif isinstance(step, TypeStep):
             self.device.type_text(step.type)
@@ -260,6 +273,8 @@ class Runner:
             return self._ask_agent(step)
         elif isinstance(step, AssertPlayingStep):
             self._assert_playing(step)
+        elif isinstance(step, ScanMenusStep | GotoStep):
+            return self._walk_menus(step)
         else:
             assert_never(step)
         return None
@@ -272,6 +287,43 @@ class Runner:
             outcome = agent.check(step.assert_screen)
         if not outcome.success:
             raise StepFailed(outcome.message, outcome)
+        return outcome
+
+    def _walk_menus(self, step: ScanMenusStep | GotoStep) -> AgentResult:
+        agent = self._require_agent()
+        if self.menus is None:
+            raise StepFailed("this step needs a data folder to remember app menus in")
+        navigator = self._navigator(agent, self.menus)
+        if isinstance(step, ScanMenusStep):
+            outcome = navigator.scan(step.scan_menus)
+        else:
+            outcome = navigator.goto(step.goto, step.app, select=step.select)
+        if not outcome.success:
+            raise StepFailed(outcome.message, outcome)
+        return outcome
+
+    def _navigator(self, agent: VisionAgent, menus: MenuStore) -> MenuNavigator:
+        return MenuNavigator(agent, menus, clock=self._clock, wall_clock=self._wall_clock)
+
+    def _is_new(self, app: App) -> bool:
+        """Whether launching ``app`` should scan its menus first: none are remembered yet."""
+        if not self.scan_new_apps or self.agent is None or self.menus is None:
+            return False
+        return self.menus.get(app.id) is None
+
+    def _first_scan(self, app: App) -> AgentResult:
+        """Open a new app by scanning its menus (the scan launches it). A failed scan only
+        leaves a message: the app is opened anyway."""
+        assert self.agent is not None
+        assert self.menus is not None
+        outcome = self._navigator(self.agent, self.menus).scan(app.id)
+        if outcome.success:
+            outcome.message = f"first time in {app.name}: {outcome.message}"
+            return outcome
+        outcome.message = f"opened {app.name}, but scanning its menus failed: {outcome.message}"
+        active = self.device.active_app()
+        if active is None or active.id != app.id:
+            self.device.launch(app.id)
         return outcome
 
     def _require_agent(self) -> VisionAgent:

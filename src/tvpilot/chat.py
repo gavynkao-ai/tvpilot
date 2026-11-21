@@ -35,12 +35,24 @@ MAX_APP_NAME = 100
 MAX_FROZEN_MINUTES = 24 * 60
 
 ActionType = Literal[
-    "launch", "goal", "press", "spec", "run", "watch", "trigger", "pattern", "request", "steps"
+    "launch",
+    "goal",
+    "press",
+    "scan",
+    "goto",
+    "spec",
+    "run",
+    "watch",
+    "trigger",
+    "pattern",
+    "request",
+    "steps",
 ]
 MAX_STEPS = 6  # actions in one "steps" action
 # What a "steps" action may chain: everything that does something; not a spec for the editor or
 # a feature request, and no steps inside steps.
-STEP_ACTIONS = ("launch", "goal", "press", "run", "watch", "trigger", "pattern")
+STEP_ACTIONS = ("launch", "goal", "press", "scan", "goto", "run", "watch", "trigger", "pattern")
+MAX_ITEM = 80  # a menu item's name
 MAX_ROUNDS = 1000
 MAX_SPECS_IN_CONTEXT = 60
 MAX_NAME = 80  # trigger and pattern names, as their stores allow
@@ -60,6 +72,13 @@ run one after another; a step that fails does not stop the rest. A "spec" or \
 - "launch": open an installed app directly, by name or ID in "app" (fast and reliable).
 - "goal": a vision agent navigates the TV until the goal is visible. Use it for anything that \
 needs several keys or looking at the screen. Give "goal" and optionally "max_steps".
+- "goto": go to a section of an app by its menu item or tab ("Live Right Now", "Search", \
+"Movies") and open it. Give "item" and "app". It walks the app's menu checking the screen after \
+every key, so it is surer than a goal for reaching a named section. It learns the app's menus \
+first if they are not remembered yet. Use an item's name as remembered (listed below).
+- "scan": learn an app's menus (its "database"): open the app ("app"), or use it where it is when \
+it is already open, and remember the items of its menu along the top and the left. It opens the \
+app itself: no "launch" before it. Opening an app for the first time scans it by itself too.
 - "press": up to {MAX_KEYS_PER_TURN} remote keys in "keys", for simple direct requests such as \
 "press Home". Allowed keys: {", ".join(AGENT_KEYS)}.
 - "spec": a complete test spec in "spec": a new one, or the edited version of the one in the \
@@ -86,6 +105,13 @@ When you are only answering, "actions" is empty.
 
 Choosing the action:
 - The user wants to open an app ("open YouTube", in any language) -> "launch".
+- The user wants an app's menus learned, scanned, or remembered, or a database or map of them \
+built ("scan Netflix", "掃描", "建立database", in any language) -> "scan" with "app". When \
+something must be done first, such as picking a profile on a "Who's watching" screen, the keys \
+or goal for it come first and the "scan" last: [press Select, scan Netflix].
+- The user wants a section, tab, or menu item of an app ("go to Live in Tubi", "打開Tubi的Live \
+Right Now", in any language) -> "goto" with "app". What should then happen inside that section \
+(play a channel) is a "goal" after it.
 - The user wants something else done on the TV now ("start playing", "go to Settings", in any \
 language) -> "goal", or "press" if one or two obvious keys do it. Do not answer that with a spec.
 - The user asks for a test or spec, or a change to the spec in the editor -> "spec".
@@ -103,8 +129,10 @@ really do what was asked.
 - The user asks for several of these in one message -> one action for each part, in order. \
 Never drop a part: everything your reply says will be done needs its own action. Example: \
 "open Tubi, play a live channel, report it if the picture does not change for 10 minutes" -> \
-[launch Tubi, goal "a live channel is playing in Tubi", watch 10 minutes]. A goal after a \
-launch names the app it happens in.
+[launch Tubi, goal "a live channel is playing in Tubi", watch 10 minutes]; when Tubi's menus \
+are remembered with a live section -> [goto "Live Right Now" in Tubi, goal "a live channel is \
+playing in Tubi", watch 10 minutes]. A goal after a launch or a goto names the app it happens \
+in.
 - A question -> no actions.
 
 Writing specs:
@@ -153,11 +181,13 @@ _ACTION_FIELDS: dict[str, Any] = {
     "pattern": {"type": "string"},
     "detail": {"type": "string"},
     "attachment": {"type": "string"},
+    "item": {"type": "string"},
     "path": {"type": "string"},
     "repeat": {"type": "integer"},
     "stop_on_failure": {"type": "boolean"},
 }
-_ACTION_TYPES = ["none", "launch", "goal", "press", "spec", "run", "watch", "trigger"]
+_ACTION_TYPES = ["none", "launch", "goal", "press", "scan", "goto", "spec", "run", "watch"]
+_ACTION_TYPES += ["trigger"]
 _ACTION_TYPES += ["pattern", "request", "steps"]
 _ACTION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -279,21 +309,24 @@ class ChatSession:
         device: str = "",
         attachments: Sequence[ChatAttachment] = (),
         specs: Sequence[str] = (),
+        menus: Sequence[str] = (),
+        active_app: str = "",
     ) -> ChatReply:
-        """Answer ``message``. Raises ChatBusyError, or LLMError if the model fails."""
+        """Answer ``message``. ``menus`` describes the app menus remembered so far.
+        Raises ChatBusyError, or LLMError if the model fails."""
         if not self._lock.acquire(blocking=False):
             raise ChatBusyError("the assistant is still answering")
         try:
             images: list[bytes] = []
             context = [f"Device: {device or 'a TV'}."]
+            if active_app:  # what "it", "this app", or "here" refers to
+                context.append(f"The app open on the TV now: {active_app}.")
             if screenshot:
                 images.append(screenshot)
                 context.append(f"Image {len(images)} is the TV screen right now.")
             else:
                 context.append("No screenshot is available.")
-            if specs:
-                shown = ", ".join(specs[:MAX_SPECS_IN_CONTEXT])
-                context.append(f"Saved specs (for a run action's path): {shown}.")
+            context.extend(_saved_context(specs, menus))
             if spec_text and spec_text.strip():
                 context.append(f"Spec open in the editor:\n```yaml\n{spec_text.strip()}\n```")
             else:
@@ -329,6 +362,7 @@ class ChatSession:
                 tuple(a.id for a in attachments),
                 specs=tuple(specs),
                 has_editor_spec=bool(spec_text and spec_text.strip()),
+                message=message,
             )
             user: dict[str, Any] = {"role": "user", "text": message}
             if attachments:
@@ -339,6 +373,22 @@ class ChatSession:
             return reply
         finally:
             self._lock.release()
+
+
+def _saved_context(specs: Sequence[str], menus: Sequence[str]) -> list[str]:
+    """What the prompt says about the saved specs and the remembered app menus."""
+    lines = []
+    if specs:
+        shown = ", ".join(specs[:MAX_SPECS_IN_CONTEXT])
+        lines.append(f"Saved specs (for a run action's path): {shown}.")
+    if menus:
+        lines.append(
+            "Remembered app menus (a goto action's item is one of these):\n"
+            + "\n".join(f"- {menu}" for menu in menus)
+        )
+    else:
+        lines.append("No app menus are remembered yet.")
+    return lines
 
 
 ATTEMPTS = 2  # one try, then one more with the reason the first was rejected
@@ -352,6 +402,7 @@ def _ask(
     *,
     specs: Sequence[str] = (),
     has_editor_spec: bool = False,
+    message: str = "",  # the user's words, checked against the actions proposed
 ) -> ChatReply:
     usage = Usage()
     feedback = error = text = ""
@@ -373,6 +424,9 @@ def _ask(
                 raise ValueError('the reply needs an "actions" list')
             if not last:
                 _check_all_parts(text, proposed)
+                _check_scan(message, proposed)
+            elif _SCAN_WORDS.search(message) and not _has_scan(proposed):
+                proposed = _scan_instead_of_launch(proposed)
             # Try the action first, then a JSON block the model may have left in its prose.
             action = _validate_action(
                 None if proposed is _MISSING else proposed,
@@ -438,6 +492,60 @@ def _check_all_parts(reply: str, proposed: Any) -> None:
             f"your reply lists {len(numbers)} things to do but gives {count} action(s); "
             'give one action in "actions" for each of them, in order'
         )
+
+
+# The user asks for an app's menus to be learned: "scan Netflix", "掃描", "建立database".
+_SCAN_WORDS = re.compile(
+    "scan|database|\u6383\u63cf|\u6383\u7784|\u6383\u4e00\u6b21|\u8cc7\u6599\u5eab"
+    "|\u626b\u63cf|\u6570\u636e\u5e93|learn (?:the |its )?menus",
+    re.IGNORECASE,
+)
+
+
+def _actions_of(proposed: Any) -> list[Any]:
+    """The proposed actions, shorthand ({"launch": "Tubi"}) written out where it can be."""
+    if isinstance(proposed, dict) and proposed.get("type") == "steps":
+        actions = list(proposed.get("actions") or [])
+    else:
+        actions = [proposed] if isinstance(proposed, dict) else []
+    expanded = []
+    for action in actions:
+        try:
+            expanded.append(_expand_shorthand(action) if isinstance(action, dict) else action)
+        except ValueError:  # left for the validation to reject
+            expanded.append(action)
+    return expanded
+
+
+def _has_scan(proposed: Any) -> bool:
+    return any(
+        isinstance(a, dict) and (a.get("type") == "scan" or "scan" in a)
+        for a in _actions_of(proposed)
+    )
+
+
+def _check_scan(message: str, proposed: Any) -> None:
+    """The user asked for a scan but no ``scan`` action came back (small models open the app
+    and stop there). Raises ValueError."""
+    if _SCAN_WORDS.search(message) and not _has_scan(proposed):
+        raise ValueError(
+            "the user asked for an app's menus to be scanned (its database), but your actions "
+            'have no "scan"; add {"type": "scan", "app": "<the app>"} as the last action, after '
+            'any keys needed first. A scan opens the app itself: no "launch" before it'
+        )
+
+
+def _scan_instead_of_launch(proposed: Any) -> Any:
+    """The last resort when the model still gave no scan: its launches become scans."""
+    actions = [
+        {"type": "scan", "app": a["app"]}
+        if isinstance(a, dict) and a.get("type") == "launch" and a.get("app")
+        else a
+        for a in _actions_of(proposed)
+    ]
+    if not actions:
+        return proposed
+    return actions[0] if len(actions) == 1 else {"type": "steps", "actions": actions}
 
 
 def _validate_action(
@@ -519,6 +627,18 @@ def _goal(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(max_steps, int) or not 1 <= max_steps <= MAX_GOAL_STEPS:
         raise ValueError(f"max_steps must be between 1 and {MAX_GOAL_STEPS}")
     return {"type": "goal", "goal": goal, "max_steps": max_steps}
+
+
+def _scan(raw: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "scan", "app": _text(raw, "app", MAX_APP_NAME, "a scan action")}
+
+
+def _goto(raw: dict[str, Any]) -> dict[str, Any]:
+    action: dict[str, Any] = {"type": "goto", "item": _text(raw, "item", MAX_ITEM, "a goto action")}
+    app = raw.get("app")
+    if isinstance(app, str) and app.strip():
+        action["app"] = " ".join(app.split())[:MAX_APP_NAME]
+    return action
 
 
 def _press(raw: dict[str, Any]) -> dict[str, Any]:
@@ -605,6 +725,8 @@ _CHECKS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "launch": _launch,
     "goal": _goal,
     "press": _press,
+    "scan": _scan,
+    "goto": _goto,
     "watch": _watch,
     "trigger": _trigger,
     "request": _request,
@@ -616,6 +738,8 @@ _SHORTHAND_FIELDS = {
     "launch": "app",
     "press": "keys",
     "goal": "goal",
+    "scan": "app",
+    "goto": "item",
     "spec": "spec",
     "watch": "frozen_minutes",
     "steps": "actions",
@@ -647,13 +771,21 @@ def _number(text: str) -> float | None:
     return float(found.group(1)) if found else None
 
 
+_TYPE_ALIASES = {"scan_menus": "scan", "scan_menu": "scan"}  # models borrow the spec's name
+
+
 def _expand_shorthand(raw: dict[str, Any]) -> dict[str, Any]:
     """Small models write {"launch": "Tubi"}, {"press": "Home"}, or {"watch": {...fields}}.
     Turn that into the canonical form, which is then validated like any other; anything else
     without a type is an error, so the model is asked again instead of the action being dropped
-    silently."""
+    silently. A spec step's name for an action (``scan_menus``) means that action."""
+    if raw.get("type") in _TYPE_ALIASES:
+        return {**raw, "type": _TYPE_ALIASES[raw["type"]]}
     if "type" in raw:
         return raw
+    for alias, kind in _TYPE_ALIASES.items():
+        if alias in raw and kind not in raw:
+            raw = {**{k: v for k, v in raw.items() if k != alias}, kind: raw[alias]}
     named = [kind for kind in _SHORTHAND_FIELDS if kind in raw]
     if len(named) != 1:
         raise ValueError('the action needs a "type": none, launch, goal, press, or spec')

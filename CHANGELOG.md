@@ -7,6 +7,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The first time an app is opened (a `launch` step, the chat's "open Tubi", the web UI's app
+  button) and a vision model is set, its menus are scanned and remembered before going on, so
+  later goals and gotos have the map. An app where no menu was found is remembered as having
+  none and is not scanned on every launch; a failed scan does not fail the launch.
+  `tvpilot run --no-scan-new-apps` turns it off.
+- A scan of an app that is already open starts where it is instead of opening it again, so a
+  profile picked first (Netflix's "Who's watching") is kept. When asked to scan an app or build
+  its menu database ("掃描", "database"), the chat proposes `scan` after any keys needed first: a
+  reply without one is sent back once, and if it still only opens the app, the launch becomes a
+  scan. `scan_menus` written as a chat action counts as `scan`, and the chat is told which app is
+  open, so "build its database" names the right app.
+- App menus. `tvpilot menus scan APP` (chat: "scan Tubi"; spec: `scan_menus`) learns the items
+  of an app's menus along the top and the left. `tvpilot menus goto ITEM --app APP` (chat: "go
+  to Live Right Now in Tubi"; spec: `goto`) walks there and checks every key on the screen: a
+  dropped key is pressed again, a jump is followed, a surprising reading is read twice, and
+  after Select the page is checked. Apps that resume a video or a show's page are brought back
+  with Back. Goto presses the keys to the item together, then checks where the focus landed
+  and walks the rest from there; when the menu no longer matches (apps change their tabs during
+  the day), it scans it again once. A menu is read by listing every marked item first, so a box
+  showing the current page or a closed icon-only menu is not taken for the focus; when the item
+  read does not move with the keys, the focus is brought into the menu first. After Select the
+  page counts as opened when the screen changed and the menu no longer has the item focused, or
+  most of the screen outside the menu changed. The scan remembers which page of the left menu
+  has the top menu (`home`), and goto opens it to reach a top-menu item from another page. A key
+  or launch the TV did not answer is sent once more. The goal agent gets the remembered menus as
+  a map. Web API: `/api/menus`.
 - Several things in one chat message: "open Tubi, play a live channel, and report it if the
   picture freezes for 10 minutes" becomes one proposal of steps (launch, goal, watch), run in
   order after one confirmation. A step that fails does not stop the rest (the watching still
@@ -55,6 +81,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A camera or capture card that drops off USB and comes back is opened again. The live view
+  used to freeze until the server was restarted (Windows: MSMF "can't grab frame").
 - The chat proposes actions more reliably. A reply that leaves out the action is asked for once
   more. A shorthand action such as `{"launch": "Tubi"}`, which small local models write, is
   understood and validated; an action without a type is asked for again instead of dropped. A spec the model wrote into its reply text instead of the action is still found and

@@ -36,6 +36,10 @@ exactly one action key, plus optional "name" (a short label):
   {"assert_screen": "statement"}      a vision model checks the statement against the screen
   {"assert_playing": true|false}      video is playing (true) or paused/frozen (false), judged by
                                       watching the screen for motion; optional "seconds"
+  {"scan_menus": "app"}               open the app and remember its menu items (tabs along the
+                                      top, a menu along the left)
+  {"goto": "menu item"}               walk to a menu item of an app and open it, checking every
+                                      key on the screen; optional "app" (opened first)
 KEY is one of: Home, Back, Select, Up, Down, Left, Right, Play, Rev, Fwd, InstantReplay, Info,
 Search, Enter, Backspace, VolumeUp, VolumeDown, VolumeMute. Play toggles between playing and
 paused: pressing it while video plays pauses it."""
@@ -102,6 +106,8 @@ _STEP_SCHEMA: dict[str, Any] = {
         _step_variant("goal", "string", max_steps="integer"),
         _step_variant("assert_screen", "string"),
         _step_variant("assert_playing", "boolean", seconds="number"),
+        _step_variant("scan_menus", "string"),
+        _step_variant("goto", "string", app="string", select="boolean"),
     ]
 }
 SPEC_SCHEMA: dict[str, Any] = {

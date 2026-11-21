@@ -163,3 +163,31 @@ def test_steady_reads_skip_the_stale_frame_drop(monkeypatch: pytest.MonkeyPatch)
     clock.now -= 0.5 * 2  # the next reads come right away (each clock reading adds 0.5)
     source.capture()
     assert len(grabs) == 1
+
+
+def test_a_device_that_dropped_off_is_opened_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    behaviors = {ANY: "picture"}
+    opened = fake_cv2(monkeypatch, behaviors)
+    clock = Clock()
+    source = CaptureCardSource(0, clock=clock)
+    opened[0].behavior = "no frames"  # the old handle never delivers again
+    behaviors[ANY] = "closed"  # and the device is gone for a while
+    with pytest.raises(FrameError, match="no frame"):
+        source.capture()  # a short dropout is not reopened yet
+    assert len(opened) == 1
+    clock.now += 3
+    with pytest.raises(FrameError, match="reopening failed"):
+        source.capture()
+    assert opened[0].released
+    assert len(opened) == 2
+    clock.now += 1  # too soon to try again
+    with pytest.raises(FrameError, match="no frame"):
+        source.capture()
+    assert len(opened) == 2
+    behaviors[ANY] = "picture"  # plugged back in
+    clock.now += 5
+    with pytest.raises(FrameError):
+        source.capture()  # this read failed; the device is opened again for the next one
+    assert len(opened) == 3
+    assert source.capture().getpixel((0, 0)) == (90, 90, 90)

@@ -3,7 +3,7 @@ from typing import Any
 import pytest
 
 from tvpilot.agent import AgentTurn
-from tvpilot.chat import ChatBusyError, ChatSession, RunContext, describe_run
+from tvpilot.chat import ChatBusyError, ChatSession, RunContext, _validate_action, describe_run
 from tvpilot.llm import LLMError, ScriptedModel, Usage
 from tvpilot.spec import RunResult, StepResult, StepStatus
 
@@ -504,3 +504,43 @@ def test_numbered_parts_are_not_checked_on_the_last_try() -> None:
     dropped = {"reply": "1. open Tubi 2. play", "actions": [{"type": "launch", "app": "Tubi"}]}
     answer = ChatSession().ask(ScriptedModel([dropped, dropped]), "open Tubi and play")
     assert answer.action == {"type": "launch", "app": "Tubi"}
+
+
+def test_a_scan_request_answered_without_a_scan_is_asked_again() -> None:
+    launch = {"reply": "好的。", "actions": [{"type": "launch", "app": "Netflix"}]}
+    picked = {
+        "reply": "好的。",
+        "actions": [{"type": "press", "keys": ["Select"]}, {"type": "scan", "app": "Netflix"}],
+    }
+    model = ScriptedModel([launch, picked])
+    answer = ChatSession().ask(model, "選第一個user進去建立database")
+    assert answer.action == {
+        "type": "steps",
+        "actions": [{"type": "press", "keys": ["Select"]}, {"type": "scan", "app": "Netflix"}],
+    }
+    assert 'have no "scan"' in model.calls[1].prompt
+
+
+def test_a_launch_becomes_a_scan_when_the_model_still_gives_none() -> None:
+    launch = {"reply": "好的。", "actions": [{"type": "launch", "app": "Netflix"}]}
+    answer = ChatSession().ask(ScriptedModel([launch, launch]), "打開Netflix並掃描建立database")
+    assert answer.action == {"type": "scan", "app": "Netflix"}
+    plain = ChatSession().ask(ScriptedModel([launch]), "open Netflix")
+    assert plain.action == {"type": "launch", "app": "Netflix"}
+    borrowed = {
+        "reply": "好的。",
+        "actions": [{"type": "launch", "app": "Netflix"}, {"type": "scan_menus", "app": "Netflix"}],
+    }
+    answer = ChatSession().ask(ScriptedModel([borrowed]), "掃描Netflix")
+    assert answer.action is not None
+    assert answer.action["actions"][1] == {"type": "scan", "app": "Netflix"}
+    assert _validate_action({"scan_menus": "Tubi"}) == {"type": "scan", "app": "Tubi"}
+    short = {"reply": "好的。", "actions": [{"launch": "Netflix"}]}
+    answer = ChatSession().ask(ScriptedModel([short, short]), "掃描Netflix")
+    assert answer.action == {"type": "scan", "app": "Netflix"}
+
+
+def test_the_app_in_front_is_named_to_the_model() -> None:
+    model = ScriptedModel([{"reply": "好的。", "actions": [{"type": "scan", "app": "Netflix"}]}])
+    ChatSession().ask(model, "建立database", active_app="Netflix")
+    assert "The app open on the TV now: Netflix." in model.calls[0].prompt

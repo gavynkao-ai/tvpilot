@@ -22,6 +22,8 @@ from tvpilot.video.opencv import import_cv2
 
 PROBE_SECONDS = 3.0  # how long a backend may take to deliver a picture, after opening
 FRESH_SECONDS = 0.25  # reads closer together than this need no buffered frame dropped
+REOPEN_AFTER = 2.0  # seconds of failed reads before the device is opened again
+REOPEN_INTERVAL = 5.0  # at most one reopen attempt this often while it keeps failing
 MAX_CAMERAS = 8  # indexes tried when listing cameras; computers rarely have more
 
 
@@ -60,23 +62,30 @@ class CaptureCardSource:
         self._cv2: Any = cv2
         self._clock = clock
         self._last_read = -float("inf")
+        self._index, self._size, self._probe_seconds = index, (width, height), probe_seconds
+        self._failing_since: float | None = None  # first failed read since the last good one
+        self._last_reopen = -float("inf")
         self.backend = ""
+        self.backend, self._capture = self._open()
+
+    def _open(self) -> tuple[str, Any]:
+        """Open the device with the first backend that shows a picture (see the module doc)."""
+        cv2 = self._cv2
         fallback: tuple[str, Any] | None = None  # opened, but only black so far
         tried = []
         for name, api in backends(cv2):
-            capture = cv2.VideoCapture(index, api)
+            capture = cv2.VideoCapture(self._index, api)
             if not capture.isOpened():
                 capture.release()
                 tried.append(f"{name}: cannot open")
                 continue
-            capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-            picture = _probe(capture, probe_seconds, clock)
+            capture.set(cv2.CAP_PROP_FRAME_WIDTH, self._size[0])
+            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self._size[1])
+            picture = _probe(capture, self._probe_seconds, self._clock)
             if picture is True:
                 if fallback is not None:
                     fallback[1].release()
-                self.backend, self._capture = name, capture
-                return
+                return name, capture
             if picture is False and fallback is None:
                 fallback = (name, capture)  # maybe the screen really is black
                 tried.append(f"{name}: black")
@@ -84,8 +93,8 @@ class CaptureCardSource:
                 capture.release()
                 tried.append(f"{name}: no frames" if picture is None else f"{name}: black")
         if fallback is None:
-            raise FrameError(f"cannot open capture device {index} ({'; '.join(tried)})")
-        self.backend, self._capture = fallback
+            raise FrameError(f"cannot open capture device {self._index} ({'; '.join(tried)})")
+        return fallback
 
     def capture(self) -> Image.Image:
         # After a pause the driver may hold a frame from before it: drop that one so we return
@@ -94,10 +103,28 @@ class CaptureCardSource:
         if self._clock() - self._last_read > FRESH_SECONDS:
             self._capture.grab()
         ok, frame = self._capture.read()
-        self._last_read = self._clock()
+        now = self._last_read = self._clock()
         if not ok or frame is None:
+            self._failing_since = self._failing_since if self._failing_since is not None else now
+            if now - self._failing_since >= REOPEN_AFTER:
+                self._reopen(now)
             raise FrameError("capture device returned no frame")
+        self._failing_since = None
         return Image.fromarray(self._cv2.cvtColor(frame, self._cv2.COLOR_BGR2RGB))
+
+    def _reopen(self, now: float) -> None:
+        """Open the device again: a USB device that dropped off and came back (Windows: MSMF
+        "device invalidated") never delivers through the old handle again."""
+        if now - self._last_reopen < REOPEN_INTERVAL:
+            return
+        self._last_reopen = now
+        self._capture.release()
+        try:
+            self.backend, self._capture = self._open()
+        except FrameError as e:
+            self._capture = _Closed()
+            raise FrameError(f"capture device lost, reopening failed: {e}") from e
+        self._failing_since = None
 
     def close(self) -> None:
         self._capture.release()
@@ -140,6 +167,19 @@ def list_cameras(
         except FrameError:
             continue
     return found
+
+
+class _Closed:
+    """Stands in for a device that could not be opened again, until the next attempt."""
+
+    def grab(self) -> bool:
+        return False
+
+    def read(self) -> tuple[bool, None]:
+        return False, None
+
+    def release(self) -> None:
+        pass
 
 
 def _probe(capture: Any, seconds: float, clock: Callable[[], float]) -> bool | None:

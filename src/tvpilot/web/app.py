@@ -43,6 +43,7 @@ from tvpilot.llm.config import (
     resolve_settings,
 )
 from tvpilot.logs import CommandStore
+from tvpilot.menus import MenuError, MenuStore
 from tvpilot.record import Recorder
 from tvpilot.report import render_report
 from tvpilot.spec import (
@@ -55,7 +56,7 @@ from tvpilot.spec import (
     load_spec,
     parse_spec,
 )
-from tvpilot.spec.models import GoalStep
+from tvpilot.spec.models import GoalStep, GotoStep, LaunchStep, ScanMenusStep
 from tvpilot.spec.rounds import MAX_ROUNDS, run_rounds
 from tvpilot.spec.runner import SETTLE_QUIET, SIM_SETTLE_QUIET
 from tvpilot.video.frames import FrameError, FrameSource, encode_jpeg
@@ -116,6 +117,7 @@ class WebState:
     closing: threading.Event = field(default_factory=threading.Event)  # the server is stopping
     connection: Connection = field(default_factory=Connection)  # switching the TV and screen
     commands: CommandStore | None = None  # saved console commands for the Logs tab
+    menus: MenuStore | None = None  # remembered app menus, for scan_menus and goto steps
 
     def make_model(self) -> ManagedModel | None:
         """A new vision model from the web UI's settings, else from ``model_factory``."""
@@ -159,6 +161,16 @@ class RunRequest(BaseModel):
 class GoalRequest(BaseModel):
     text: str = Field(min_length=1, max_length=500)
     max_steps: int = Field(default=15, ge=1, le=100)
+
+
+class ScanMenusRequest(BaseModel):
+    app: str = Field(min_length=1, max_length=100)
+
+
+class GotoRequest(BaseModel):
+    item: str = Field(min_length=1, max_length=80)
+    app: str | None = Field(default=None, max_length=100)
+    select: bool = True
 
 
 class ChatRequest(BaseModel):
@@ -227,6 +239,7 @@ def create_app(state: WebState) -> FastAPI:
     _add_screen_routes(app, state)
     _add_remote_routes(app, state)
     _add_spec_routes(app, state)
+    _add_menu_routes(app, state)
     _add_job_routes(app, state)
     _add_recording_routes(app, state)
     _add_chat_routes(app, state)
@@ -298,9 +311,15 @@ def _add_remote_routes(app: FastAPI, state: WebState) -> None:
 
     @app.post("/api/launch")
     def launch(body: LaunchRequest) -> dict[str, Any]:
+        """Open an app; the first time (no menus remembered for it), as a job that scans its
+        menus, when a vision model and a screen are there."""
         _require_idle(state)
         try:
             target = resolve_app(body.app, state.device.apps())
+            spec = TestSpec(name=f"Open {target.name}", steps=[LaunchStep(launch=target.id)])
+            if _is_new_app(state, target.id) and _scans_new_apps(state, spec):
+                started = _start(state, "goal", spec.name, _run_job(state, spec))
+                return {"ok": True, "app": target.name, "scanning": True, **started}
             state.device.launch(target.id)
         except DeviceError as e:
             raise HTTPException(502, str(e)) from e
@@ -328,6 +347,35 @@ def _add_spec_routes(app: FastAPI, state: WebState) -> None:
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(body.text, encoding="utf-8")
         return {"ok": True, "path": path, "steps": len(spec.steps)}
+
+
+def _add_menu_routes(app: FastAPI, state: WebState) -> None:
+    """Remembered app menus: list, forget, and scan or go to an item as a background job."""
+
+    @app.get("/api/menus")
+    def menus() -> list[dict[str, Any]]:
+        return [found.to_dict() for found in state.menus.all()] if state.menus else []
+
+    @app.delete("/api/menus/{app_id}")
+    def forget_menus(app_id: str) -> dict[str, bool]:
+        if state.menus is None:
+            raise HTTPException(404, "app menus are off on this server")
+        try:
+            state.menus.delete(app_id)
+        except MenuError as e:
+            raise HTTPException(404, str(e)) from e
+        return {"ok": True}
+
+    @app.post("/api/menus/scan")
+    def scan_menus(body: ScanMenusRequest) -> dict[str, Any]:
+        spec = TestSpec(name=f"Scan {body.app}", steps=[ScanMenusStep(scan_menus=body.app)])
+        return _start(state, "goal", spec.name, _run_job(state, spec))
+
+    @app.post("/api/menus/goto")
+    def goto(body: GotoRequest) -> dict[str, Any]:
+        step = GotoStep(goto=body.item, app=body.app, select=body.select)
+        spec = TestSpec(name=step.describe(), steps=[step])
+        return _start(state, "goal", spec.name, _run_job(state, spec))
 
 
 def _add_job_routes(app: FastAPI, state: WebState) -> None:
@@ -490,6 +538,8 @@ def _add_chat_routes(app: FastAPI, state: WebState) -> None:
                 device=state.device_label,
                 attachments=attachments,
                 specs=_list_specs(state.specs_dir),
+                menus=[found.describe() for found in state.menus.all()] if state.menus else [],
+                active_app=_active_app_name(state),
             )
         except ChatBusyError as e:
             raise HTTPException(409, str(e)) from e
@@ -638,6 +688,30 @@ def _turn_event(turn: AgentTurn) -> Event:
     }
 
 
+def _active_app_name(state: WebState) -> str:
+    """The app in front, for the chat (``"the home screen"``), or ``""`` if the TV won't say."""
+    try:
+        active = state.device.active_app()
+    except DeviceError:
+        return ""
+    return active.name if active else "none (the home screen)"
+
+
+def _is_new_app(state: WebState, app_id: str) -> bool:
+    """No menus are remembered for this app yet."""
+    try:
+        return state.menus is not None and state.menus.get(app_id) is None
+    except MenuError:
+        return False
+
+
+def _scans_new_apps(state: WebState, spec: TestSpec) -> bool:
+    """The spec opens an app, and the first visit to an app can scan its menus."""
+    if state.menus is None or state.screen is None:
+        return False
+    return any(isinstance(step, LaunchStep) for step in spec.steps)
+
+
 def _run_job(
     state: WebState, spec: TestSpec, rounds: int = 1, stop_on_failure: bool = False
 ) -> JobBody:
@@ -649,6 +723,9 @@ def _run_job(
             model = state.make_model()
             if model is None:
                 return {"status": "error", "message": f"this has AI steps: {SETUP_HINT}"}
+        elif _scans_new_apps(state, spec):
+            model = state.make_model()  # optional: without one, a new app is just opened
+        if model is not None:
             model.on_retry = _retry_logger(publish)
         publish({"type": "spec", "steps": [step.label() for step in spec.steps]})
         try:
@@ -662,6 +739,7 @@ def _run_job(
                     on_turn=lambda turn: publish(_turn_event(turn)),
                     should_stop=job.stop_requested.is_set,
                     sleep=state.sleep,
+                    menus=state.menus,
                 )
             # No device lock here: while a job runs, the API rejects key presses (409).
             runner = Runner(
@@ -669,6 +747,7 @@ def _run_job(
                 agent=agent,
                 screen=state.screen,
                 logs=state.logs.sessions(),
+                menus=state.menus,
                 on_step=lambda step: publish(_step_event(step)),
                 should_stop=job.stop_requested.is_set,
                 settle_quiet=SIM_SETTLE_QUIET if state.simulator else SETTLE_QUIET,
