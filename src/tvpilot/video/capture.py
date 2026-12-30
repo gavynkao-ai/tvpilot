@@ -7,6 +7,8 @@ backend that opens but delivers nothing, or only all-zero frames (what DirectSho
 the HDMI input has no signal), is passed over for the next one; if none shows a picture, the
 first that delivered frames is kept, since the screen may really be black. On Linux the device
 is read directly first (:mod:`tvpilot.video.v4l2`), which skips frames damaged on the USB link.
+A camera that streams but stays silent is opened again a few times, and not handed to OpenCV,
+whose reader would show the damaged frames: some cameras need a second start now and then.
 """
 
 import sys
@@ -27,6 +29,7 @@ FRESH_SECONDS = 0.25  # reads closer together than this need no buffered frame d
 REOPEN_AFTER = 2.0  # seconds of failed reads before the device is opened again
 REOPEN_INTERVAL = 5.0  # at most one reopen attempt this often while it keeps failing
 DIRECT = -1  # in place of an OpenCV backend number: read by V4L2Capture
+DIRECT_TRIES = 3  # times a silent device is opened again before giving up
 MAX_CAMERAS = 8  # indexes tried when listing cameras; computers rarely have more
 
 
@@ -89,18 +92,7 @@ class CaptureCardSource:
         fallback: tuple[str, Any] | None = None  # opened, but only black so far
         tried = []
         for name, api in backends(cv2):
-            capture = (
-                V4L2Capture(self._index, cv2)
-                if api == DIRECT
-                else cv2.VideoCapture(self._index, api)
-            )
-            if not capture.isOpened():
-                capture.release()
-                tried.append(f"{name}: cannot open")
-                continue
-            capture.set(cv2.CAP_PROP_FRAME_WIDTH, self._size[0])
-            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self._size[1])
-            picture = _probe(capture, self._probe_seconds, self._clock)
+            capture, picture = self._try(api)
             if picture is True:
                 if fallback is not None:
                     fallback[1].release()
@@ -109,11 +101,33 @@ class CaptureCardSource:
                 fallback = (name, capture)  # maybe the screen really is black
                 tried.append(f"{name}: black")
             else:
+                reason = "no frames" if picture is None else "black"
+                tried.append(f"{name}: {reason if capture.isOpened() else 'cannot open'}")
                 capture.release()
-                tried.append(f"{name}: no frames" if picture is None else f"{name}: black")
+            if api == DIRECT and capture.streamed:
+                break  # it can be read directly: OpenCV would only add the damaged frames
         if fallback is None:
             raise FrameError(f"cannot open capture device {self._index} ({'; '.join(tried)})")
         return fallback
+
+    def _try(self, api: int) -> tuple[Any, bool | None]:
+        """Open the device with one backend; the capture, and what :func:`_probe` says of it."""
+        cv2 = self._cv2
+        if api != DIRECT:
+            return self._probed(cv2.VideoCapture(self._index, api))
+        for _ in range(DIRECT_TRIES):
+            capture, picture = self._probed(V4L2Capture(self._index, cv2))
+            if picture is not None or not capture.streamed:
+                break
+            capture.release()  # silent: start it again
+        return capture, picture
+
+    def _probed(self, capture: Any) -> tuple[Any, bool | None]:
+        if not capture.isOpened():
+            return capture, None
+        capture.set(self._cv2.CAP_PROP_FRAME_WIDTH, self._size[0])
+        capture.set(self._cv2.CAP_PROP_FRAME_HEIGHT, self._size[1])
+        return capture, _probe(capture, self._probe_seconds, self._clock)
 
     def capture(self) -> Image.Image:
         # After a pause the driver may hold a frame from before it: drop that one so we return

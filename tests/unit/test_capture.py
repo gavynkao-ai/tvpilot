@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from tvpilot.video import FrameError, v4l2
-from tvpilot.video.capture import DIRECT, CaptureCardSource, backends
+from tvpilot.video.capture import DIRECT, DIRECT_TRIES, CaptureCardSource, backends
 from tvpilot.video.v4l2 import FLAG_ERROR, V4L2Capture
 
 MSMF, DSHOW, ANY = 1400, 700, 0
@@ -16,7 +16,9 @@ MSMF, DSHOW, ANY = 1400, 700, 0
 
 class FakeCapture:
     def __init__(self, behavior: str) -> None:
-        self.behavior = behavior  # "picture", "black", "no frames", or "closed"
+        # "picture", "black", "no frames", "closed", or "unusable" (V4L2: a format it cannot read)
+        self.behavior = behavior
+        self.streamed = behavior in ("picture", "black", "no frames")
         self.size: dict[int, float] = {}
         self.released = False
 
@@ -30,7 +32,7 @@ class FakeCapture:
         return True
 
     def read(self) -> tuple[bool, Any]:
-        if self.behavior == "no frames":
+        if self.behavior in ("no frames", "unusable"):
             return False, None
         value = 0 if self.behavior == "black" else 90
         return True, np.full((4, 4, 3), value, dtype=np.uint8)
@@ -39,8 +41,11 @@ class FakeCapture:
         self.released = True
 
 
-def fake_cv2(monkeypatch: pytest.MonkeyPatch, behaviors: dict[int, str]) -> list[FakeCapture]:
+def fake_cv2(
+    monkeypatch: pytest.MonkeyPatch, behaviors: dict[int, str], *, silent_starts: int = 0
+) -> list[FakeCapture]:
     opened: list[FakeCapture] = []
+    silent = ["no frames"] * silent_starts  # how the device answers when first read directly
 
     def video_capture(index: int, api: int) -> FakeCapture:
         opened.append(FakeCapture(behaviors[api]))
@@ -62,7 +67,7 @@ def fake_cv2(monkeypatch: pytest.MonkeyPatch, behaviors: dict[int, str]) -> list
     direct = behaviors.get(DIRECT, "closed")
 
     def direct_capture(index: int, cv2: Any) -> FakeCapture:
-        capture = FakeCapture(direct)
+        capture = FakeCapture(silent.pop() if silent else direct)
         if direct != "closed":
             opened.append(capture)
         return capture
@@ -215,6 +220,32 @@ def test_linux_reads_the_device_directly(monkeypatch: pytest.MonkeyPatch) -> Non
     source = CaptureCardSource(0, clock=Clock())
     assert source.backend == "V4L2"
     assert len(opened) == 1
+
+
+def test_a_silent_camera_is_started_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    opened = fake_cv2(monkeypatch, {DIRECT: "picture", ANY: "picture"}, silent_starts=2)
+    source = CaptureCardSource(0, clock=Clock())
+    assert source.backend == "V4L2"  # not OpenCV, which shows damaged frames
+    assert [capture.released for capture in opened] == [True, True, False]
+
+
+def test_opencv_is_not_asked_for_a_camera_that_stays_silent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    opened = fake_cv2(monkeypatch, {DIRECT: "no frames", ANY: "picture"})
+    with pytest.raises(FrameError, match=r"\(V4L2: no frames\)"):
+        CaptureCardSource(0, clock=Clock())
+    assert len(opened) == DIRECT_TRIES
+    assert all(capture.released for capture in opened)
+
+
+def test_opencv_reads_formats_the_direct_reader_cannot(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    opened = fake_cv2(monkeypatch, {DIRECT: "unusable", ANY: "picture"})
+    assert CaptureCardSource(0, clock=Clock()).backend == "default"
+    assert len(opened) == 2
 
 
 class FakeV4L2(V4L2Capture):

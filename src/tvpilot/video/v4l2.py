@@ -69,6 +69,7 @@ class V4L2Capture:
         self._streaming = False
         self._pixel_format = self._stride = 0
         self.damaged = 0  # frames skipped so far
+        self.streamed = False  # whether the device could be started: this can read its format
         self._fd = -1
         if not supported():
             return
@@ -167,7 +168,7 @@ class V4L2Capture:
             self._maps.append(mmap.mmap(self._fd, length, offset=offset))
             self._queue(index)
         self._ioctl(STREAMON, bytearray(struct.pack("=I", CAPTURE_TYPE)))
-        self._streaming = True
+        self._streaming = self.streamed = True
 
     def _decode(self, index: int, used: int) -> Any:
         """The frame in a buffer as a BGR array of its own, or None if part of it is missing."""
