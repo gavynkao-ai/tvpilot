@@ -81,6 +81,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Linux: a USB camera or capture card is read as MJPG when it offers it. Uncompressed video
+  could lose data on the way (Raspberry Pi 4), and the picture jumped sideways for one frame.
 - A camera or capture card that drops off USB and comes back is opened again. The live view
   used to freeze until the server was restarted (Windows: MSMF "can't grab frame").
 - The chat proposes actions more reliably. A reply that leaves out the action is asked for once

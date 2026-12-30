@@ -52,6 +52,8 @@ def fake_cv2(monkeypatch: pytest.MonkeyPatch, behaviors: dict[int, str]) -> list
         CAP_ANY=ANY,
         CAP_PROP_FRAME_WIDTH=3,
         CAP_PROP_FRAME_HEIGHT=4,
+        CAP_PROP_FOURCC=6,
+        VideoWriter=SimpleNamespace(fourcc=lambda *letters: "".join(letters)),
         COLOR_BGR2RGB=4,
         cvtColor=lambda frame, code: frame[..., ::-1],
     )
@@ -113,6 +115,13 @@ def test_no_working_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_cv2(monkeypatch, {MSMF: "closed", DSHOW: "no frames"})
     with pytest.raises(FrameError, match=r"MSMF: cannot open; DSHOW: no frames"):
         CaptureCardSource(2, clock=Clock())
+
+
+def test_linux_asks_for_compressed_frames_before_the_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    opened = fake_cv2(monkeypatch, {ANY: "picture"})
+    CaptureCardSource(0, clock=Clock())
+    assert list(opened[0].size.items()) == [(6, "MJPG"), (3, 1280), (4, 720)]
 
 
 def test_lost_signal(monkeypatch: pytest.MonkeyPatch) -> None:

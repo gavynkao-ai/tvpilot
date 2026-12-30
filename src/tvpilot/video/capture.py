@@ -6,6 +6,10 @@ only uncompressed YUY2, about 5 frames a second at 1080p against 27 with Media F
 backend that opens but delivers nothing, or only all-zero frames (what DirectShow shows when
 the HDMI input has no signal), is passed over for the next one; if none shows a picture, the
 first that delivered frames is kept, since the screen may really be black.
+
+On Linux, compressed frames (MJPG) are asked for: V4L2 otherwise picks uncompressed YUYV, about
+55 MB a second at 720p30, and a USB link that loses some of it (seen on a Raspberry Pi 4) shows
+frames whose lower part is shifted sideways. A device without MJPG keeps its own format.
 """
 
 import sys
@@ -79,6 +83,8 @@ class CaptureCardSource:
                 capture.release()
                 tried.append(f"{name}: cannot open")
                 continue
+            if sys.platform.startswith("linux"):  # before the size, which depends on the format
+                capture.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter.fourcc(*"MJPG"))
             capture.set(cv2.CAP_PROP_FRAME_WIDTH, self._size[0])
             capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self._size[1])
             picture = _probe(capture, self._probe_seconds, self._clock)
