@@ -62,6 +62,7 @@ from tvpilot.spec.runner import SETTLE_QUIET, SIM_SETTLE_QUIET
 from tvpilot.video.frames import FrameError, FrameSource, encode_jpeg
 from tvpilot.video.shared import LatestFrame
 from tvpilot.web.attachments import Attachments, add_attachment_routes, resolve
+from tvpilot.web.camera import add_camera_routes
 from tvpilot.web.connection import Connection, add_connection_routes
 from tvpilot.web.growth import Growth, add_growth_routes
 from tvpilot.web.issues import Issues, add_issue_routes
@@ -246,6 +247,7 @@ def create_app(state: WebState) -> FastAPI:
     add_log_routes(app, state)
     add_settings_routes(app, state)
     add_connection_routes(app, state)
+    add_camera_routes(app, state)
     add_issue_routes(app, state)
     add_growth_routes(app, state)
     add_attachment_routes(app, state)

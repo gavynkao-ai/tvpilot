@@ -568,6 +568,14 @@ pre.spec {
 .connection-found:empty { display: none; }
 .screen-preview { display: block; width: 100%; max-width: 320px; margin: 8px 0; border-radius: 6px; border: 1px solid var(--border); background: var(--screen-bg); }
 
+.camera-live { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; margin: 8px 0; border-radius: 6px; background: var(--screen-bg); }
+.camera-controls { display: grid; gap: 8px; }
+.camera-control { display: grid; grid-template-columns: 130px minmax(0, 1fr) 48px; gap: 10px; align-items: center; min-height: 32px; }
+.camera-control input[type="range"] { width: 100%; }
+.camera-control input[type="checkbox"] { justify-self: start; width: 18px; height: 18px; }
+.camera-control output { text-align: right; font-variant-numeric: tabular-nums; }
+.camera-control.automatic { opacity: 0.55; }
+
 /* --- toast ------------------------------------------------------------------------------ */
 .toast {
   position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%);

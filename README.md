@@ -143,6 +143,10 @@ any HTTP endpoint that returns a screenshot.
 > Media Foundation (fast, about 30 fps at 1080p with common USB HDMI sticks) and falls back to
 > DirectShow; if the picture stays black, check that the HDMI source is on and not HDCP-protected.
 
+> **A camera pointed at the TV (Linux, Raspberry Pi):** if small text is hard to read, open
+> **Connection > Camera settings…** in the web UI, or use `tvpilot camera show` and
+> `tvpilot camera set sharpness=200`. The settings are remembered for that camera.
+
 Add `--report report.html` to `run` or `goal` for a self-contained HTML report with the agent's
 full trace.
 

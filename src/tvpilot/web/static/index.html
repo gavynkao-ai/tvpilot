@@ -533,10 +533,27 @@
         <img id="screen-preview" class="screen-preview" alt="Preview of the chosen camera" hidden />
         <p id="connection-result" class="model-result" role="status"></p>
         <div class="actions">
+          <button id="camera-open" class="btn" type="button" hidden>Camera settings…</button>
           <span class="spacer"></span>
           <button id="connection-close" class="btn" type="button">Close</button>
         </div>
       </form>
+    </dialog>
+
+    <dialog id="camera-dialog" class="dialog camera-dialog" aria-labelledby="camera-title">
+      <h2 id="camera-title">Camera settings</h2>
+      <p class="muted small">
+        Changes show right away and are remembered for this camera. More sharpness can make small
+        text easier to read. If manual exposure is too dark, go back to automatic.
+      </p>
+      <img id="camera-live" class="camera-live" alt="Live picture of the TV screen" />
+      <div id="camera-controls" class="camera-controls"></div>
+      <p id="camera-result" class="model-result" role="status"></p>
+      <div class="actions">
+        <button id="camera-reset" class="btn" type="button">Camera defaults</button>
+        <span class="spacer"></span>
+        <button id="camera-close" class="btn primary" type="button">Close</button>
+      </div>
     </dialog>
 
     <div id="toast" class="toast" role="alert" hidden></div>

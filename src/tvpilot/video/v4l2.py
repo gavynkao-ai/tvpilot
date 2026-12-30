@@ -36,19 +36,20 @@ BUFFER = struct.Struct("=5I4x16x16xIIQ3I4x")  # index, type, bytesused, flags, f
 # memory, offset, length, reserved, request_fd
 
 
-def _code(direction: int, number: int, size: int) -> int:
+def ioctl_code(direction: int, number: int, size: int) -> int:
+    """A V4L2 request number: direction 1 writes, 2 reads, 3 does both."""
     return direction << 30 | size << 16 | ord("V") << 8 | number
 
 
-QUERYCAP = _code(2, 0, CAPABILITY_SIZE)
-S_FMT = _code(3, 5, FORMAT_SIZE)
-REQBUFS = _code(3, 8, REQUEST_SIZE)
-QUERYBUF = _code(3, 9, BUFFER_SIZE)
-QBUF = _code(3, 15, BUFFER_SIZE)
-DQBUF = _code(3, 17, BUFFER_SIZE)
-STREAMON = _code(1, 18, 4)
-STREAMOFF = _code(1, 19, 4)
-S_PARM = _code(3, 22, PARM_SIZE)
+QUERYCAP = ioctl_code(2, 0, CAPABILITY_SIZE)
+S_FMT = ioctl_code(3, 5, FORMAT_SIZE)
+REQBUFS = ioctl_code(3, 8, REQUEST_SIZE)
+QUERYBUF = ioctl_code(3, 9, BUFFER_SIZE)
+QBUF = ioctl_code(3, 15, BUFFER_SIZE)
+DQBUF = ioctl_code(3, 17, BUFFER_SIZE)
+STREAMON = ioctl_code(1, 18, 4)
+STREAMOFF = ioctl_code(1, 19, 4)
+S_PARM = ioctl_code(3, 22, PARM_SIZE)
 
 
 def supported() -> bool:

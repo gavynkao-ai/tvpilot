@@ -7,6 +7,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Camera settings (Linux): exposure, gain, white balance, sharpness, 50/60 Hz anti-flicker and
+  more, in the web UI (Connection > Camera settings…, with the live picture) and as
+  `tvpilot camera show|set|reset`. They are remembered per camera and put back whenever it is
+  opened or plugged in again.
 - The first time an app is opened (a `launch` step, the chat's "open Tubi", the web UI's app
   button) and a vision model is set, its menus are scanned and remembered before going on, so
   later goals and gotos have the map. An app where no menu was found is remembered as having

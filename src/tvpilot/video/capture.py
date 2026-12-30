@@ -59,19 +59,29 @@ class CaptureCardSource:
         height: int = 720,
         probe_seconds: float = PROBE_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        prepare: Callable[[int], None] | None = None,
     ) -> None:
+        """``prepare`` is called with the index each time the device has been opened, also after
+        it dropped off and came back (which resets a camera's own settings)."""
         try:
             cv2 = import_cv2("capture cards")
         except ImportError as e:
             raise FrameError(str(e)) from e
         self._cv2: Any = cv2
         self._clock = clock
+        self._prepare = prepare
         self._last_read = -float("inf")
         self._index, self._size, self._probe_seconds = index, (width, height), probe_seconds
         self._failing_since: float | None = None  # first failed read since the last good one
         self._last_reopen = -float("inf")
         self.backend = ""
-        self.backend, self._capture = self._open()
+        self.backend, self._capture = self._open_prepared()
+
+    def _open_prepared(self) -> tuple[str, Any]:
+        opened = self._open()
+        if self._prepare is not None:
+            self._prepare(self._index)
+        return opened
 
     def _open(self) -> tuple[str, Any]:
         """Open the device with the first backend that shows a picture (see the module doc)."""
@@ -129,7 +139,7 @@ class CaptureCardSource:
         self._last_reopen = now
         self._capture.release()
         try:
-            self.backend, self._capture = self._open()
+            self.backend, self._capture = self._open_prepared()
         except FrameError as e:
             self._capture = _Closed()
             raise FrameError(f"capture device lost, reopening failed: {e}") from e

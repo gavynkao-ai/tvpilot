@@ -184,7 +184,8 @@ def test_a_device_that_dropped_off_is_opened_again(monkeypatch: pytest.MonkeyPat
     behaviors = {ANY: "picture"}
     opened = fake_cv2(monkeypatch, behaviors)
     clock = Clock()
-    source = CaptureCardSource(0, clock=clock)
+    prepared: list[int] = []
+    source = CaptureCardSource(0, clock=clock, prepare=prepared.append)
     opened[0].behavior = "no frames"  # the old handle never delivers again
     behaviors[ANY] = "closed"  # and the device is gone for a while
     with pytest.raises(FrameError, match="no frame"):
@@ -205,6 +206,7 @@ def test_a_device_that_dropped_off_is_opened_again(monkeypatch: pytest.MonkeyPat
         source.capture()  # this read failed; the device is opened again for the next one
     assert len(opened) == 3
     assert source.capture().getpixel((0, 0)) == (90, 90, 90)
+    assert prepared == [0, 0]  # its settings were put back, too
 
 
 def test_linux_reads_the_device_directly(monkeypatch: pytest.MonkeyPatch) -> None:

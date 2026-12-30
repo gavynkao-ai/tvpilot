@@ -2261,6 +2261,8 @@ function showConnection(info) {
   $("#connection-button").title = t("TV: {device} · Screen: {screen}", { device: info.device, screen: screenLabel(info.screen) });
   $("#screen-source").textContent = t("Screen: {screen}", { screen: screenLabel(info.screen) });
   if (changed) startScreen(info.has_screen);
+  $("#camera-open").hidden = info.camera == null;
+  if (info.camera == null && $("#camera-dialog").open) $("#camera-dialog").close();
   if ($("#connection-dialog").open) fillScreenSelect();
 }
 
@@ -2399,6 +2401,94 @@ function setUpConnection() {
       t("Showing {screen}.", { screen: screenLabel(connection.info.screen) }),
     );
   });
+}
+
+// --- camera settings ---------------------------------------------------------------------------
+
+const CAMERA_LABELS = {
+  auto_exposure: "Exposure mode",
+  exposure_time_absolute: "Exposure time",
+  gain: "Gain",
+  white_balance_automatic: "Auto white balance",
+  white_balance_temperature: "White balance",
+  focus_automatic_continuous: "Autofocus",
+  focus_absolute: "Focus",
+  brightness: "Brightness",
+  contrast: "Contrast",
+  saturation: "Saturation",
+  sharpness: "Sharpness",
+  gamma: "Gamma",
+  backlight_compensation: "Backlight compensation",
+  power_line_frequency: "Anti-flicker",
+};
+
+function showCameraResult(kind, text) {
+  $("#camera-result").className = `model-result ${kind}`;
+  $("#camera-result").textContent = text;
+}
+
+function cameraControl(control) {
+  const id = `camera-${control.name}`;
+  const label = el("label", { for: id, text: t(CAMERA_LABELS[control.name] ?? control.name) });
+  let input;
+  let output = null;
+  if (control.kind === "menu") {
+    const options = Object.entries(control.options).map(([value, text]) => el("option", { value, text: t(text) }));
+    input = el("select", { id }, ...options);
+    input.value = String(control.value);
+  } else if (control.kind === "bool") {
+    input = el("input", { id, type: "checkbox" });
+    input.checked = control.value !== 0;
+  } else {
+    // min, max and step first: a range input clamps the value it is given to them.
+    input = el("input", { id, type: "range", min: control.minimum, max: control.maximum, step: control.step || 1 });
+    input.value = String(control.value);
+    output = el("output", { for: id, text: String(control.value) });
+    input.addEventListener("input", () => (output.textContent = input.value));
+  }
+  input.disabled = !control.active;
+  input.addEventListener("change", () => {
+    const value = control.kind === "bool" ? Number(input.checked) : Number(input.value);
+    changeCamera(() => api("/api/camera/controls", { method: "PUT", body: JSON.stringify({ name: control.name, value }) }));
+  });
+  return el("div", { class: `camera-control${control.active ? "" : " automatic"}` }, label, input, output);
+}
+
+function showCameraControls(info) {
+  const focused = document.activeElement?.id;
+  $("#camera-controls").replaceChildren(...info.controls.map(cameraControl));
+  if (focused?.startsWith("camera-")) document.getElementById(focused)?.focus();
+  if (!info.controls.length) showCameraResult("warn", t("This camera has no settings to change."));
+}
+
+/** Changes go to the camera one after another, so the last one made is the last one set. */
+let cameraQueue = Promise.resolve();
+function changeCamera(change) {
+  cameraQueue = cameraQueue.then(async () => {
+    try {
+      showCameraControls(await change());
+      showCameraResult("", "");
+    } catch (error) {
+      showCameraResult("error", error.message);
+    }
+  });
+  return cameraQueue;
+}
+
+function openCamera() {
+  $("#connection-dialog").close();
+  $("#camera-controls").replaceChildren();
+  showCameraResult("", "");
+  $("#camera-live").src = `/api/stream.mjpg?t=${Date.now()}`;
+  $("#camera-dialog").showModal();
+  changeCamera(() => api("/api/camera/controls"));
+}
+
+function setUpCamera() {
+  $("#camera-open").addEventListener("click", openCamera);
+  $("#camera-close").addEventListener("click", () => $("#camera-dialog").close());
+  $("#camera-dialog").addEventListener("close", () => $("#camera-live").removeAttribute("src"));
+  $("#camera-reset").addEventListener("click", () => changeCamera(() => post("/api/camera/controls/reset")));
 }
 
 // --- feature requests --------------------------------------------------------------------------
@@ -2621,6 +2711,7 @@ async function main() {
   setUpIssues();
   setUpRequests();
   setUpConnection();
+  setUpCamera();
   setUpSavedCommands();
   setUpSerialPanel();
   compileHighlights();

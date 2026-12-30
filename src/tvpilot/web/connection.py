@@ -23,6 +23,7 @@ from tvpilot.devices.roku import ECP_PORT
 from tvpilot.devices.simulator import SimulatedTV
 from tvpilot.video import FrameError, FrameSource, SimulatorFrameSource, encode_jpeg, is_blank
 from tvpilot.video.capture import MAX_CAMERAS, Camera, CaptureCardSource, list_cameras
+from tvpilot.video.controls import CameraSettings
 from tvpilot.video.shared import LatestFrame
 
 if TYPE_CHECKING:
@@ -69,6 +70,7 @@ class Connection:
     open_camera: Callable[[int], FrameSource] = CaptureCardSource
     find_cameras: Callable[..., list[Camera]] = list_cameras
     find_devices: Callable[[float], list[DiscoveredDevice]] = discover
+    camera_settings: CameraSettings | None = None  # picture settings, remembered per camera
     camera_fps: float = CAMERA_FPS
     opened: list[LatestFrame] = field(default_factory=list)  # screens opened here
 

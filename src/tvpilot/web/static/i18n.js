@@ -442,6 +442,33 @@ const ZH = {
   "Opening…": "開啟中…",
   "Showing {screen}.": "正在顯示{screen}。",
 
+  // camera settings
+  "Camera settings…": "相機設定…",
+  "Camera settings": "相機設定",
+  "Changes show right away and are remembered for this camera. More sharpness can make small text easier to read. If manual exposure is too dark, go back to automatic.":
+    "調整會立即生效，並為這台相機記住。提高銳利度可以讓小字更容易看清楚。手動曝光如果太暗，請改回自動。",
+  "Camera defaults": "還原相機預設值",
+  "This camera has no settings to change.": "這台相機沒有可調整的設定。",
+  "Exposure mode": "曝光模式",
+  "Exposure time": "曝光時間",
+  Gain: "增益",
+  "Auto white balance": "自動白平衡",
+  "White balance": "白平衡",
+  Autofocus: "自動對焦",
+  Focus: "對焦",
+  Brightness: "亮度",
+  Contrast: "對比",
+  Saturation: "飽和度",
+  Sharpness: "銳利度",
+  Gamma: "Gamma 值",
+  "Backlight compensation": "背光補償",
+  "Anti-flicker": "防閃爍",
+  "Manual Mode": "手動",
+  "Aperture Priority Mode": "自動",
+  Disabled: "關閉",
+  "50 Hz": "50 赫茲",
+  "60 Hz": "60 赫茲",
+
   // activity feed
   Activity: "活動",
   "Live updates": "即時更新",

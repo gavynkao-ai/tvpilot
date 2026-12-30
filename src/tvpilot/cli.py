@@ -11,6 +11,7 @@ import webbrowser
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, TypeVar
 
@@ -82,6 +83,7 @@ from tvpilot.video import (
     is_blank,
 )
 from tvpilot.video.capture import MAX_CAMERAS, CaptureCardSource, list_cameras
+from tvpilot.video.controls import CAMERA_FILE, CameraSettings, Control, ControlError
 
 SIM = "sim"
 COMMANDS_FILE = "commands.json"  # saved console commands, in the data folder
@@ -209,9 +211,13 @@ def _split_address(address: str) -> tuple[str, int]:
     return address, ECP_PORT
 
 
-def _open_screen(value: str, stack: ExitStack) -> FrameSource:
+def _camera_settings(data_dir: Path | None = None) -> CameraSettings:
+    return CameraSettings((data_dir or default_data_dir()) / CAMERA_FILE)
+
+
+def _open_screen(value: str, stack: ExitStack, data_dir: Path | None = None) -> FrameSource:
     if value.isdigit():
-        card = CaptureCardSource(int(value))
+        card = CaptureCardSource(int(value), prepare=_camera_settings(data_dir).restore)
         stack.callback(card.close)
         return card
     if value.startswith(("http://", "https://")):
@@ -255,7 +261,10 @@ def _wait_for_logs(sessions: Sequence[LogSession]) -> None:
 
 @contextmanager
 def _open_session(
-    target: str, screen: str | None = None, logs: Sequence[str] = ()
+    target: str,
+    screen: str | None = None,
+    logs: Sequence[str] = (),
+    data_dir: Path | None = None,
 ) -> Iterator[_Session]:
     with ExitStack() as stack:
         source: FrameSource | None = None
@@ -271,7 +280,7 @@ def _open_session(
             host, port = _split_address(target)
             device = stack.enter_context(RokuDevice(host, port=port))
         if screen:
-            source = _open_screen(screen, stack)
+            source = _open_screen(screen, stack, data_dir)
         sessions = tuple(_open_log(log, stack, tv) for log in logs)
         yield _Session(device, source, describe, sessions, tv)
 
@@ -702,7 +711,8 @@ def _serve(
     if log is None and device == SIM:
         log = [SIM]  # the simulator's console, so the Logs tab has something to show
     try:
-        with _open_session(device, screen) as session, ExitStack() as stack:
+        with _open_session(device, screen, data_dir=data_dir) as session, ExitStack() as stack:
+            camera_settings = _camera_settings(data_dir)
             # A capture card can keep up with a smooth live view; the simulator draws each frame.
             fps = 10 if device == SIM else 30
             shared = (
@@ -730,6 +740,8 @@ def _serve(
                     simulator=session.tv,
                     sim_device=session.device if session.tv else None,
                     screen_label=_screen_label(device, screen),
+                    open_camera=partial(CaptureCardSource, prepare=camera_settings.restore),
+                    camera_settings=camera_settings,
                 ),
             )
             stack.callback(state.connection.close)
@@ -1361,6 +1373,66 @@ def cameras(
             camera.preview.convert("RGB").save(path)
             line += f"  {path}"
         typer.echo(line)
+
+
+camera_app = typer.Typer(
+    help="Adjust a camera's picture: exposure, gain, white balance, sharpness (Linux).",
+    no_args_is_help=True,
+)
+app.add_typer(camera_app, name="camera")
+
+CameraArgument = Annotated[int, typer.Argument(min=0, help="Camera index (see: tvpilot cameras).")]
+
+
+def _print_controls(controls: list[Control]) -> None:
+    for c in controls:
+        if c.kind == "menu":
+            allowed = ", ".join(f"{value}={label}" for value, label in c.options.items())
+        else:
+            allowed = f"{c.minimum}-{c.maximum}"
+        line = f"{c.name:<27} {c.value:>6}  ({allowed}; default {c.default})"
+        typer.echo(line if c.active else f"{line}  automatic")
+
+
+@camera_app.command("show")
+def camera_show(index: CameraArgument = 0) -> None:
+    """Show a camera's settings and what they can be."""
+    try:
+        with _camera_settings().open_controls(index) as controls:
+            _print_controls(controls.all())
+    except ControlError as e:
+        raise _fail(str(e)) from e
+
+
+@camera_app.command("set")
+def camera_set(
+    values: Annotated[
+        list[str], typer.Argument(help="NAME=VALUE, e.g. auto_exposure=1 sharpness=160.")
+    ],
+    index: Annotated[int, typer.Option("--camera", min=0, help="Camera index.")] = 0,
+    data_dir: DataDirOption = None,
+) -> None:
+    """Change settings. They are remembered and put back whenever the camera is opened."""
+    wanted: dict[str, int] = {}
+    for item in values:
+        name, _, number = item.partition("=")
+        try:
+            wanted[name.strip()] = int(number)
+        except ValueError:
+            raise _fail(f"use NAME=NUMBER, not {item!r}", EXIT_USAGE) from None
+    try:
+        _print_controls(_camera_settings(data_dir).set(index, wanted))
+    except ControlError as e:
+        raise _fail(str(e)) from e
+
+
+@camera_app.command("reset")
+def camera_reset(index: CameraArgument = 0, data_dir: DataDirOption = None) -> None:
+    """Go back to the camera's own defaults and forget the remembered settings."""
+    try:
+        _print_controls(_camera_settings(data_dir).reset(index))
+    except ControlError as e:
+        raise _fail(str(e)) from e
 
 
 @app.command()
