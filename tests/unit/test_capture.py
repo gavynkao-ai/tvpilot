@@ -18,7 +18,7 @@ class FakeCapture:
     def __init__(self, behavior: str) -> None:
         # "picture", "black", "no frames", "closed", or "unusable" (V4L2: a format it cannot read)
         self.behavior = behavior
-        self.streamed = behavior in ("picture", "black", "no frames")
+        self.readable = behavior != "unusable"
         self.size: dict[int, float] = {}
         self.released = False
 
@@ -73,6 +73,7 @@ def fake_cv2(
         return capture
 
     monkeypatch.setattr("tvpilot.video.capture.V4L2Capture", direct_capture)
+    monkeypatch.setattr("tvpilot.video.capture.DIRECT_PAUSE", 0)
     return opened
 
 

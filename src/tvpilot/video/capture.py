@@ -29,7 +29,8 @@ FRESH_SECONDS = 0.25  # reads closer together than this need no buffered frame d
 REOPEN_AFTER = 2.0  # seconds of failed reads before the device is opened again
 REOPEN_INTERVAL = 5.0  # at most one reopen attempt this often while it keeps failing
 DIRECT = -1  # in place of an OpenCV backend number: read by V4L2Capture
-DIRECT_TRIES = 3  # times a silent device is opened again before giving up
+DIRECT_TRIES = 6  # times a silent device is started before giving up: seen silent for 15 s
+DIRECT_PAUSE = 1.0  # seconds between them; waiting on without a new start does not wake it
 MAX_CAMERAS = 8  # indexes tried when listing cameras; computers rarely have more
 
 
@@ -93,6 +94,7 @@ class CaptureCardSource:
         tried = []
         for name, api in backends(cv2):
             capture, picture = self._try(api)
+            opened = capture.isOpened()
             if picture is True:
                 if fallback is not None:
                     fallback[1].release()
@@ -102,9 +104,9 @@ class CaptureCardSource:
                 tried.append(f"{name}: black")
             else:
                 reason = "no frames" if picture is None else "black"
-                tried.append(f"{name}: {reason if capture.isOpened() else 'cannot open'}")
+                tried.append(f"{name}: {reason if opened else 'cannot open'}")
                 capture.release()
-            if api == DIRECT and capture.streamed:
+            if api == DIRECT and opened and capture.readable:
                 break  # it can be read directly: OpenCV would only add the damaged frames
         if fallback is None:
             raise FrameError(f"cannot open capture device {self._index} ({'; '.join(tried)})")
@@ -115,11 +117,14 @@ class CaptureCardSource:
         cv2 = self._cv2
         if api != DIRECT:
             return self._probed(cv2.VideoCapture(self._index, api))
-        for _ in range(DIRECT_TRIES):
+        for number in range(DIRECT_TRIES):
+            if number:
+                time.sleep(DIRECT_PAUSE)
             capture, picture = self._probed(V4L2Capture(self._index, cv2))
-            if picture is not None or not capture.streamed:
+            if picture is not None or not capture.isOpened() or not capture.readable:
                 break
-            capture.release()  # silent: start it again
+            if number < DIRECT_TRIES - 1:
+                capture.release()  # silent, or refused to start: try again
         return capture, picture
 
     def _probed(self, capture: Any) -> tuple[Any, bool | None]:
