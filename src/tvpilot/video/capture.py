@@ -5,7 +5,8 @@ Foundation is tried first: with common USB HDMI sticks (such as MS2109 ones) Dir
 only uncompressed YUY2, about 5 frames a second at 1080p against 27 with Media Foundation. A
 backend that opens but delivers nothing, or only all-zero frames (what DirectShow shows when
 the HDMI input has no signal), is passed over for the next one; if none shows a picture, the
-first that delivered frames is kept, since the screen may really be black.
+first that delivered frames is kept, since the screen may really be black. On Linux the device
+is read directly first (:mod:`tvpilot.video.v4l2`), which skips frames damaged on the USB link.
 """
 
 import sys
@@ -19,11 +20,13 @@ from PIL import Image
 
 from tvpilot.video.frames import FrameError
 from tvpilot.video.opencv import import_cv2
+from tvpilot.video.v4l2 import V4L2Capture
 
 PROBE_SECONDS = 3.0  # how long a backend may take to deliver a picture, after opening
 FRESH_SECONDS = 0.25  # reads closer together than this need no buffered frame dropped
 REOPEN_AFTER = 2.0  # seconds of failed reads before the device is opened again
 REOPEN_INTERVAL = 5.0  # at most one reopen attempt this often while it keeps failing
+DIRECT = -1  # in place of an OpenCV backend number: read by V4L2Capture
 MAX_CAMERAS = 8  # indexes tried when listing cameras; computers rarely have more
 
 
@@ -37,9 +40,11 @@ class Camera:
 
 
 def backends(cv2: Any) -> list[tuple[str, int]]:
-    """OpenCV capture backends to try, best first, for this platform."""
+    """Capture backends to try, best first, for this platform."""
     if sys.platform == "win32":
         return [("MSMF", cv2.CAP_MSMF), ("DSHOW", cv2.CAP_DSHOW)]
+    if sys.platform.startswith("linux"):
+        return [("V4L2", DIRECT), ("default", cv2.CAP_ANY)]
     return [("default", cv2.CAP_ANY)]
 
 
@@ -74,7 +79,11 @@ class CaptureCardSource:
         fallback: tuple[str, Any] | None = None  # opened, but only black so far
         tried = []
         for name, api in backends(cv2):
-            capture = cv2.VideoCapture(self._index, api)
+            capture = (
+                V4L2Capture(self._index, cv2)
+                if api == DIRECT
+                else cv2.VideoCapture(self._index, api)
+            )
             if not capture.isOpened():
                 capture.release()
                 tried.append(f"{name}: cannot open")

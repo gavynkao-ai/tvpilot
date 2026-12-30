@@ -81,6 +81,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Linux: frames of a USB camera or capture card that were damaged on the way are skipped. They
+  used to be shown, and the picture jumped sideways for a moment (seen on a Raspberry Pi 4).
 - A camera or capture card that drops off USB and comes back is opened again. The live view
   used to freeze until the server was restarted (Windows: MSMF "can't grab frame").
 - The chat proposes actions more reliably. A reply that leaves out the action is asked for once

@@ -7,8 +7,9 @@ from typing import Any
 import numpy as np
 import pytest
 
-from tvpilot.video import FrameError
-from tvpilot.video.capture import CaptureCardSource, backends
+from tvpilot.video import FrameError, v4l2
+from tvpilot.video.capture import DIRECT, CaptureCardSource, backends
+from tvpilot.video.v4l2 import FLAG_ERROR, V4L2Capture
 
 MSMF, DSHOW, ANY = 1400, 700, 0
 
@@ -56,6 +57,17 @@ def fake_cv2(monkeypatch: pytest.MonkeyPatch, behaviors: dict[int, str]) -> list
         cvtColor=lambda frame, code: frame[..., ::-1],
     )
     monkeypatch.setitem(sys.modules, "cv2", module)
+    # Reading the device directly (Linux) comes first; closed unless a test says otherwise, so
+    # that no test opens a camera of the computer it runs on.
+    direct = behaviors.get(DIRECT, "closed")
+
+    def direct_capture(index: int, cv2: Any) -> FakeCapture:
+        capture = FakeCapture(direct)
+        if direct != "closed":
+            opened.append(capture)
+        return capture
+
+    monkeypatch.setattr("tvpilot.video.capture.V4L2Capture", direct_capture)
     return opened
 
 
@@ -75,6 +87,8 @@ def test_backends_per_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
     assert backends(cv2) == [("MSMF", MSMF), ("DSHOW", DSHOW)]
     monkeypatch.setattr(sys, "platform", "linux")
+    assert backends(cv2) == [("V4L2", DIRECT), ("default", ANY)]
+    monkeypatch.setattr(sys, "platform", "darwin")
     assert backends(cv2) == [("default", ANY)]
 
 
@@ -191,3 +205,80 @@ def test_a_device_that_dropped_off_is_opened_again(monkeypatch: pytest.MonkeyPat
         source.capture()  # this read failed; the device is opened again for the next one
     assert len(opened) == 3
     assert source.capture().getpixel((0, 0)) == (90, 90, 90)
+
+
+def test_linux_reads_the_device_directly(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    opened = fake_cv2(monkeypatch, {DIRECT: "picture", ANY: "picture"})
+    source = CaptureCardSource(0, clock=Clock())
+    assert source.backend == "V4L2"
+    assert len(opened) == 1
+
+
+class FakeV4L2(V4L2Capture):
+    """A device with frames ready in its buffers: (first byte, bytes used, flags) each."""
+
+    def __init__(self, frames: list[tuple[int, int, int]], pixel_format: int = v4l2.YUYV) -> None:
+        super().__init__(-1, _FakeColors)
+        self._fd, self._streaming = 99, True
+        self._size, self._stride, self._pixel_format = (4, 2), 8, pixel_format
+        self.frames = frames
+        self.queued: list[int] = []
+
+    def _ready(self, seconds: float) -> bool:
+        return bool(self.frames)
+
+    def _dequeue(self) -> tuple[int, int, int]:
+        value, used, flags = self.frames.pop(0)
+        self._maps = [bytearray([value] * 16)]  # type: ignore[list-item]
+        return 0, used, flags
+
+    def _queue(self, index: int) -> None:
+        self.queued.append(index)
+
+
+class _FakeColors:
+    COLOR_YUV2BGR_YUYV = IMREAD_COLOR = 1
+
+    @staticmethod
+    def cvtColor(pixels: Any, code: int) -> Any:
+        return pixels
+
+    @staticmethod
+    def imdecode(data: Any, flags: int) -> Any:
+        return data
+
+
+def test_frames_damaged_on_the_way_are_skipped() -> None:
+    capture = FakeV4L2([(1, 16, FLAG_ERROR), (2, 10, 0), (3, 16, 0), (4, 16, 0)])
+    ok, frame = capture.read()
+    assert ok
+    assert frame.shape == (2, 4, 2)
+    assert frame.flat[0] == 3  # not the marked one, nor the one that is too short
+    assert capture.damaged == 2
+    assert len(capture.queued) == 3  # every buffer went back to the driver
+    assert capture.read()[1].flat[0] == 4
+    assert capture.read() == (False, None)
+
+
+def test_compressed_frames_are_decoded() -> None:
+    capture = FakeV4L2([(1, 0, 0), (7, 5, 0)], v4l2.MJPG)
+    ok, data = capture.read()
+    assert ok
+    assert list(data) == [7] * 5
+
+
+def test_grab_drops_the_frames_already_waiting() -> None:
+    capture = FakeV4L2([(1, 16, 0), (2, 16, 0)])
+    assert capture.grab()
+    assert capture.frames == []
+    capture.frames.append((3, 16, 0))
+    assert capture.read()[1].flat[0] == 3
+
+
+def test_a_missing_device_is_not_opened() -> None:
+    capture = V4L2Capture(9999, None)
+    assert not capture.isOpened()
+    assert capture.read() == (False, None)
+    assert not capture.grab()
+    capture.release()
