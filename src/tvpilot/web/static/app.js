@@ -314,6 +314,10 @@ function updateStep(step) {
   badge.textContent = BADGES[step.status] ? t(BADGES[step.status]) : step.status;
   if (step.status !== "skipped") item.querySelector(".dur").textContent = `${step.duration.toFixed(2)}s`;
   if (step.message) item.append(el("p", { class: "message", text: step.message }));
+  if (step.check) {
+    const text = t(step.check.confirmed ? "Checked: {text}" : "Not confirmed: {text}", { text: t(step.check.text) });
+    item.append(el("p", { class: step.check.confirmed ? "check" : "check unconfirmed", text }));
+  }
   state.currentStep = step.index + 1;
   markRunning(state.currentStep);
 }

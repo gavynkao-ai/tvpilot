@@ -40,6 +40,10 @@ exactly one action key, plus optional "name" (a short label):
                                       top, a menu along the left)
   {"goto": "menu item"}               walk to a menu item of an app and open it, checking every
                                       key on the screen; optional "app" (opened first)
+press, type, launch and wait also take an optional "expect": "statement", checked by a vision
+model right after the step; press and type take an optional "expect_change": true|false, which
+fails the step unless the screen changed (true) or stayed the same (false). Every launch and
+Home press is checked anyway: use these options only when asked to, or to keep existing ones.
 KEY is one of: Home, Back, Select, Up, Down, Left, Right, Play, Rev, Fwd, InstantReplay, Info,
 Search, Enter, Backspace, VolumeUp, VolumeDown, VolumeMute. Play toggles between playing and
 paused: pressing it while video plays pauses it."""
@@ -94,14 +98,16 @@ def _step_variant(action: str, kind: str, **options: str) -> dict[str, Any]:
     }
 
 
+_KEY_CHECKS = {"expect": "string", "expect_change": "boolean"}
+
 # One variant per step type: with a single object listing every field, schema-constrained
 # models fill in fields of other step types (a "max_steps" on a press, a second action).
 _STEP_SCHEMA: dict[str, Any] = {
     "anyOf": [
-        _step_variant("press", "string", repeat="integer", interval="number"),
-        _step_variant("wait", "number"),
-        _step_variant("type", "string"),
-        _step_variant("launch", "string"),
+        _step_variant("press", "string", repeat="integer", interval="number", **_KEY_CHECKS),
+        _step_variant("wait", "number", expect="string"),
+        _step_variant("type", "string", **_KEY_CHECKS),
+        _step_variant("launch", "string", expect="string"),
         _step_variant("assert_app", "string", timeout="number"),
         _step_variant("goal", "string", max_steps="integer"),
         _step_variant("assert_screen", "string"),

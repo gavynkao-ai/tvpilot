@@ -493,6 +493,21 @@ steps:
   - scan_menus: Tubi          # learn an app's menus (goto does this itself when needed)
 ```
 
+Every step that acts on the TV is checked after it ran, and the result is shown under the step:
+
+- `launch` and `press: Home` ask the TV which app is open; the wrong app fails the step.
+- Other keys and `type` compare the screen before and after. No change is shown as "not
+  confirmed" and does not fail the step: a key at the end of a list rightly does nothing.
+
+Say what should happen to make a step stricter:
+
+```yaml
+  - press: Right
+    expect_change: true       # fails if the screen looks the same (false: if it changed); no model
+  - press: Select
+    expect: The Settings menu is open   # vision check; also for launch, type and wait
+```
+
 Invalid specs fail fast with step-numbered errors:
 
 ```

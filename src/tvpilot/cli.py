@@ -298,6 +298,11 @@ def _print_step(step: StepResult) -> None:
     typer.echo(line)
     if step.message:
         typer.echo(f"          {step.message}")
+    if step.check:
+        if step.check.confirmed:
+            typer.secho(f"          checked: {step.check.text}", dim=True)
+        else:
+            typer.secho(f"          not confirmed: {step.check.text}", fg=typer.colors.YELLOW)
 
 
 def _print_turn(turn: AgentTurn) -> None:

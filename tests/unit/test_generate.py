@@ -17,6 +17,7 @@ from tvpilot.generate.llm import SPEC_SCHEMA, apply_waits
 from tvpilot.llm import ScriptedModel
 from tvpilot.record import FrameRecord, KeyEvent, Recorder, Recording
 from tvpilot.spec import dump_spec, load_spec, parse_spec
+from tvpilot.spec.dump import step_to_dict
 from tvpilot.spec.models import ACTIONS, PressStep, TypeStep, WaitStep
 
 
@@ -81,7 +82,7 @@ def test_waits_with_frames_follow_loading_only() -> None:
     ]
     spec = spec_from_events(keys, name="x", frames=frames)
     assert [type(step) for step in spec.steps] == [PressStep, WaitStep, PressStep, PressStep]
-    assert spec.steps[1].model_dump() == {"name": None, "wait": 3.0}  # 2.2 + 0.5, rounded up
+    assert step_to_dict(spec.steps[1]) == {"wait": 3.0}  # 2.2 + 0.5, rounded up
 
 
 def test_no_events() -> None:

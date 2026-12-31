@@ -440,6 +440,8 @@ pre.diff .del { color: var(--fail); }
 .step.pending .label { color: var(--muted); }
 .dur { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .step .message { margin: 4px 0 0 46px; color: var(--fail); overflow-wrap: anywhere; }
+.step .check { margin: 2px 0 0 46px; color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.step .check.unconfirmed { color: var(--skip); }
 .turns { list-style: none; margin: 6px 0 0 46px; padding: 0; display: grid; gap: 8px; }
 .turn { display: grid; grid-template-columns: 112px 1fr; gap: 10px; align-items: start; }
 .turn img { width: 112px; border-radius: 6px; border: 1px solid var(--border); display: block; }

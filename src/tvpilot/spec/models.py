@@ -18,6 +18,14 @@ optional settings for that action::
       - goto: Live Right Now   # walk to a remembered menu item, checking each key (vision)
         app: Tubi
 
+Every ``press``, ``type`` and ``launch`` is checked after it ran (see ``Runner``). These steps
+can also say what should happen::
+
+      - press: Right
+        expect_change: true    # fails if the screen looks the same (no model)
+      - press: Select
+        expect: The Settings menu is open   # vision check, also for launch, type and wait
+
 A spec can also fail on debug log lines (``tvpilot run --log ...``)::
 
     fail_on_log: ["Kernel panic", "FATAL"]   # regular expressions
@@ -59,7 +67,24 @@ class _Step(BaseModel):
         raise NotImplementedError
 
 
-class PressStep(_Step):
+class _CheckedStep(_Step):
+    """A step that can say what the screen should show afterwards."""
+
+    expect: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Checked on the screen after the step by the vision model.",
+    )
+
+
+class _KeyStep(_CheckedStep):
+    expect_change: bool | None = Field(
+        default=None,
+        description="Fail unless the screen changed (true) or stayed the same (false).",
+    )
+
+
+class PressStep(_KeyStep):
     """Press a remote key, optionally several times."""
 
     action: ClassVar[str] = "press"
@@ -76,7 +101,7 @@ class PressStep(_Step):
         return f"press {self.press}" + (f" x{self.repeat}" if self.repeat > 1 else "")
 
 
-class WaitStep(_Step):
+class WaitStep(_CheckedStep):
     """Pause for a number of seconds."""
 
     action: ClassVar[str] = "wait"
@@ -86,7 +111,7 @@ class WaitStep(_Step):
         return f"wait {self.wait:g}s"
 
 
-class LaunchStep(_Step):
+class LaunchStep(_CheckedStep):
     """Launch an app by ID or (partial) name."""
 
     action: ClassVar[str] = "launch"
@@ -96,7 +121,7 @@ class LaunchStep(_Step):
         return f"launch {self.launch}"
 
 
-class TypeStep(_Step):
+class TypeStep(_KeyStep):
     """Type text into the focused on-screen keyboard."""
 
     action: ClassVar[str] = "type"
@@ -257,7 +282,11 @@ class TestSpec(BaseModel):
     @property
     def needs_vision(self) -> bool:
         """Whether any step needs a vision model and a screen source."""
-        return any(isinstance(step, VISION_STEP_TYPES) for step in self.steps)
+        return any(
+            isinstance(step, VISION_STEP_TYPES)
+            or (isinstance(step, _CheckedStep) and step.expect is not None)
+            for step in self.steps
+        )
 
 
 def load_spec(path: Path) -> TestSpec:

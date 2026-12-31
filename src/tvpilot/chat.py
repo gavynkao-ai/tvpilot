@@ -259,6 +259,8 @@ def describe_run(result: RunResult) -> RunContext:
         line = f"  {step.index}. {step.label}: {step.status.value}"
         if step.message:
             line += f" ({step.message})"
+        if step.check and not step.check.confirmed:
+            line += f" (not confirmed: {step.check.text})"
         lines.append(line)
         for turn in step.turns[-turns_left:] if turns_left else ():
             lines.append(

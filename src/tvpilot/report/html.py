@@ -44,6 +44,7 @@ h1 { font-size: 26px; margin: 0 0 4px; }
 .skipped .badge { color: var(--skip); }
 .label { font-weight: 600; } .dur { color: var(--muted); font-size: 13px; margin-left: auto; }
 .message { margin: 8px 0 0; color: var(--fail); }
+.check { margin: 8px 0 0; color: var(--muted); } .check.unconfirmed { color: var(--skip); }
 img { display: block; max-width: 100%; height: auto; border-radius: 6px;
   border: 1px solid var(--border); }
 .shot { margin-top: 10px; max-width: 480px; }
@@ -144,6 +145,9 @@ def _step(step: StepResult) -> str:
     parts.append("</div>")
     if step.message:
         parts.append(f'<p class="message">{escape(step.message)}</p>')
+    if step.check:
+        kind, lead = ("", "Checked") if step.check.confirmed else (" unconfirmed", "Not confirmed")
+        parts.append(f'<p class="check{kind}">{lead}: {escape(step.check.text)}</p>')
     failed = step.status is StepStatus.FAILED
     # With times on both, the log goes between the agent's screens instead of after them.
     together = bool(step.turns and step.logs and step.started and step.turns[0].time)

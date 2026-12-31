@@ -5,7 +5,7 @@ import pytest
 from PIL import Image
 
 from tvpilot.devices import App, DeviceError, DeviceInfo
-from tvpilot.spec import Runner, StepResult, StepStatus, parse_spec
+from tvpilot.spec import Check, Runner, StepResult, StepStatus, parse_spec
 
 APPS = [App("11", "StreamFlix"), App("22", "TubeView")]
 
@@ -349,3 +349,119 @@ def test_assert_playing_needs_a_screen() -> None:
     runner = Runner(FakeDevice(), sleep=lambda _: None)
     result = runner.run(parse_spec({"name": "s", "steps": [{"assert_playing": True}]}))
     assert result.steps[0].message == "assert_playing needs a screen source"
+
+
+# --- the check after each step ---
+
+
+def check_runner(device: FakeDevice, screen: StaticScreen | None = None) -> Runner:
+    clock = FakeClock()
+    return Runner(device, screen=screen, sleep=clock.sleep, clock=clock)
+
+
+def run_one(runner: Runner, step: dict[str, object]) -> StepResult:
+    return runner.run(parse_spec({"name": "s", "steps": [step]})).steps[0]
+
+
+class ReactingTV(FakeDevice):
+    """Leaves the app on Home, and shows a new screen for every key but Up."""
+
+    def __init__(self, screen: StaticScreen, foreground: App | None = None) -> None:
+        super().__init__(foreground=foreground)
+        self.screen = screen
+
+    def press(self, key: str) -> None:
+        super().press(key)
+        if key == "Home":
+            self.foreground = None
+        if key != "Up":
+            self.screen.image = Image.new("RGB", (1280, 720), (200, 200, 200))
+
+
+def test_launch_and_home_are_checked_with_the_tv() -> None:
+    device = ReactingTV(StaticScreen())
+    runner = check_runner(device)
+    launched = run_one(runner, {"launch": "TubeView"})
+    assert launched.check == Check(True, "the TV reports that the app is open")
+    home = run_one(runner, {"press": "Home"})
+    assert home.check == Check(True, "the TV reports the home screen")
+
+
+def test_launch_that_does_not_open_the_app_fails() -> None:
+    device = FakeDevice()
+    device.launch = lambda app_id: None  # type: ignore[method-assign]
+    step = run_one(check_runner(device), {"launch": "TubeView"})
+    assert step.status is StepStatus.FAILED
+    assert step.message == "expected app 'TubeView', but the home screen is showing"
+    assert step.check is None
+
+
+def test_home_that_stays_in_the_app_fails() -> None:
+    step = run_one(check_runner(FakeDevice(foreground=APPS[0])), {"press": "Home"})
+    assert step.status is StepStatus.FAILED
+    assert step.message == "expected the home screen, but 'StreamFlix' is in front"
+
+
+def test_home_is_only_unconfirmed_when_the_tv_does_not_answer() -> None:
+    class Silent(FakeDevice):
+        def active_app(self) -> App | None:
+            raise DeviceError("timed out")
+
+    step = run_one(check_runner(Silent()), {"press": "Home"})
+    assert step.status is StepStatus.PASSED
+    assert step.check == Check(False, "the TV did not answer which app is open")
+
+
+@pytest.mark.parametrize(
+    ("step", "status", "check"),
+    [
+        ({"press": "Down"}, "passed", Check(True, "the screen changed")),
+        ({"press": "Up"}, "passed", Check(False, "the screen did not change")),
+        ({"press": "Down", "expect_change": True}, "passed", Check(True, "the screen changed")),
+        ({"press": "Up", "expect_change": True}, "failed", None),
+        ({"press": "Down", "expect_change": False}, "failed", None),
+        (
+            {"press": "Up", "expect_change": False},
+            "passed",
+            Check(True, "the screen stayed the same, as expected"),
+        ),
+    ],
+)
+def test_keys_are_checked_on_the_screen(
+    step: dict[str, object], status: str, check: Check | None
+) -> None:
+    screen = StaticScreen()
+    result = run_one(check_runner(ReactingTV(screen), screen), step)
+    assert (result.status.value, result.check) == (status, check)
+
+
+def test_a_moving_screen_proves_nothing() -> None:
+    class Video(StaticScreen):
+        def capture(self) -> Image.Image:
+            self.image = Image.eval(self.image, lambda v: 255 - v)
+            return self.image
+
+    result = run_one(check_runner(FakeDevice(), Video()), {"press": "Down", "expect_change": True})
+    assert result.status is StepStatus.PASSED
+    assert result.check is not None
+    assert not result.check.confirmed
+
+
+def test_expect_change_needs_a_screen() -> None:
+    result = run_one(check_runner(FakeDevice()), {"press": "Down", "expect_change": True})
+    assert result.message == "expect_change needs a screen source"
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_expect_asks_the_vision_model(passed: bool) -> None:
+    runner, _ = agent_runner([{"reason": "Settings is open", "passed": passed}])
+    runner.settle_timeout = 0
+    spec = {"name": "s", "steps": [{"press": "Select", "expect": "Settings is open"}]}
+    assert parse_spec(spec).needs_vision
+    step = runner.run(parse_spec(spec)).steps[0]
+    assert len(step.turns) == 1
+    if passed:
+        assert step.check == Check(True, "Settings is open")
+    else:
+        assert step.status is StepStatus.FAILED
+        assert step.message == "expected 'Settings is open': Settings is open"

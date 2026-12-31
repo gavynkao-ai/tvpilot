@@ -30,9 +30,11 @@ from tvpilot.spec.models import (
     WaitStep,
 )
 from tvpilot.video.frames import (
+    CHANGE_THRESHOLD,
     MOTION_THRESHOLD,
     FrameError,
     FrameSource,
+    difference,
     encode_jpeg,
     signature,
     wait_for_stable,
@@ -50,12 +52,35 @@ HOME = "home"  # ``assert_app: home`` expects the home screen
 APP_POLL_INTERVAL = 0.5
 MIN_MOVING_CHECKS = 2  # video counts as playing when it moved in at least this many checks
 SETTLE_INTERVAL = 0.2
+# How long the TV may take to report the app a launch opened, or that Home left the app.
+LAUNCH_CHECK_TIMEOUT = 10.0
+HOME_CHECK_TIMEOUT = 5.0
 
 
 class StepStatus(StrEnum):
     PASSED = "passed"
     FAILED = "failed"
     SKIPPED = "skipped"
+
+
+@dataclass(frozen=True)
+class Check:
+    """What was seen after a passed step: did it do what it should? Not ``confirmed`` means
+    that nothing showed it worked, not that it failed."""
+
+    confirmed: bool
+    text: str
+
+
+# The web UI translates these texts (web/static/i18n.js).
+APP_OPEN = Check(True, "the TV reports that the app is open")
+AT_HOME = Check(True, "the TV reports the home screen")
+APP_UNKNOWN = Check(False, "the TV did not answer which app is open")
+CHANGED = Check(True, "the screen changed")
+UNCHANGED = Check(False, "the screen did not change")
+STILL_AS_EXPECTED = Check(True, "the screen stayed the same, as expected")
+MOVING = Check(False, "the screen keeps moving, so a change cannot be told apart")
+NO_PICTURE = Check(False, "no picture to compare")
 
 
 @dataclass(frozen=True)
@@ -70,6 +95,7 @@ class StepResult:
     usage: Usage = Usage()
     logs: tuple[LogLine, ...] = ()  # debug log lines received while the step ran
     started: float = 0.0  # when the step began, in seconds since the epoch (like log lines)
+    check: Check | None = None  # for a passed step that acts on the TV
 
 
 @dataclass
@@ -110,6 +136,12 @@ class Runner:
     With ``logs``, each step keeps the log lines received while it ran, and fails if one of them
     matches the spec's ``fail_on_log`` patterns. With a screen, steps that send keys end once
     the screen has reacted and settled (at most ``settle_timeout`` seconds).
+
+    Steps that act on the TV are checked afterwards. After a ``launch`` or ``press: Home`` the TV
+    is asked which app is open, and the wrong one fails the step. After other keys and text the
+    screen is compared with the one before: no change is only noted (``StepResult.check``), as
+    a key at the end of a list rightly does nothing, unless the step has ``expect_change``.
+    A step's ``expect`` sentence is checked by the vision agent.
     """
 
     def __init__(
@@ -170,11 +202,9 @@ class Runner:
             cursors = [session.next_id for session in self.logs]
             agent: AgentResult | None = None
             frame: Image.Image | None = None
+            check: Check | None = None
             try:
-                before = self._signature() if _sends_keys(step) else None
-                agent = self._execute(step)
-                if before is not None:
-                    frame = self._settle(before)
+                agent, frame, check = self._attempt(step)
             except StepFailed as e:
                 failed = True
                 status, message, agent = StepStatus.FAILED, str(e), e.agent
@@ -202,9 +232,25 @@ class Runner:
                     usage=agent.usage if agent else Usage(),
                     logs=logs,
                     started=started_at,
+                    check=check if status is StepStatus.PASSED else None,
                 ),
             )
         return result
+
+    def _attempt(self, step: Step) -> tuple[AgentResult | None, Image.Image | None, Check | None]:
+        """Run a step, wait for the screen to settle, and check what the step did."""
+        before = self._signature() if _sends_keys(step) else None
+        agent = self._execute(step)
+        frame, settled = None, False
+        if before is not None:
+            frame, settled = self._settle(before)
+        check = self._verify(step, before, frame, settled, agent)
+        expected = self._check_expected(step, agent)
+        if expected is not None:
+            check = Check(True, expected.message)
+            turns = [*agent.turns, *expected.turns] if agent else expected.turns
+            agent = AgentResult(expected.goal, True, agent.message if agent else "", turns)
+        return agent, frame, check
 
     def _record(self, result: RunResult, step: StepResult) -> None:
         result.steps.append(step)
@@ -237,10 +283,12 @@ class Runner:
         except FrameError:
             return None
 
-    def _settle(self, before: Image.Image) -> Image.Image | None:
+    def _settle(self, before: Image.Image) -> tuple[Image.Image | None, bool]:
+        """The screen after a step, and whether it stopped changing in time."""
         assert self.screen is not None
+        started = self._clock()
         try:
-            return wait_for_stable(
+            frame = wait_for_stable(
                 self.screen,
                 timeout=self.settle_timeout,
                 interval=SETTLE_INTERVAL,
@@ -250,7 +298,73 @@ class Runner:
                 clock=self._clock,
             )
         except FrameError:
+            return None, False
+        return frame, self._clock() - started < self.settle_timeout
+
+    def _verify(
+        self,
+        step: Step,
+        before: Image.Image | None,
+        frame: Image.Image | None,
+        settled: bool,
+        agent: AgentResult | None,
+    ) -> Check | None:
+        """Whether the step did what it should, without a model.
+
+        Raises:
+            StepFailed: the wrong app is open, or ``expect_change`` was not met.
+        """
+        if isinstance(step, LaunchStep):
+            app = resolve_app(step.launch, self.device.apps())
+            return self._check_app(app, LAUNCH_CHECK_TIMEOUT, APP_OPEN, agent)
+        if not isinstance(step, PressStep | TypeStep):
             return None
+        change = _compare(before, frame, settled)
+        if step.expect_change is not None:
+            if self.screen is None:
+                raise StepFailed("expect_change needs a screen source")
+            if step.expect_change and change is UNCHANGED:
+                raise StepFailed("expected the screen to change, but it stayed the same")
+            if not step.expect_change and change is CHANGED:
+                raise StepFailed("expected the screen to stay the same, but it changed")
+            if change is UNCHANGED:
+                change = STILL_AS_EXPECTED
+        if isinstance(step, PressStep) and step.press == "Home":
+            return self._check_app(None, HOME_CHECK_TIMEOUT, AT_HOME, agent)
+        return change if self.screen is not None else None
+
+    def _check_app(
+        self, expected: App | None, timeout: float, confirmed: Check, agent: AgentResult | None
+    ) -> Check:
+        """Ask the TV which app is open until it is ``expected`` (None: the home screen). No
+        answer at all is not a failure: the step's own command did reach the TV."""
+        deadline = self._clock() + timeout
+        while True:
+            try:
+                active = self.device.active_app()
+                if (active and active.id) == (expected and expected.id):
+                    return confirmed
+                problem = _app_mismatch(active, expected.name if expected else HOME)
+            except DeviceError:
+                problem = ""
+            if self._clock() >= deadline or self._should_stop():
+                if problem:
+                    raise StepFailed(problem, agent)
+                return APP_UNKNOWN
+            self._sleep(APP_POLL_INTERVAL)
+
+    def _check_expected(self, step: Step, agent: AgentResult | None) -> AgentResult | None:
+        """Have the vision agent check the step's ``expect`` sentence, if it has one."""
+        if not isinstance(step, PressStep | TypeStep | LaunchStep | WaitStep):
+            return None
+        if step.expect is None:
+            return None
+        outcome = self._require_agent().check(step.expect)
+        if not outcome.success:
+            if agent is not None:
+                outcome.turns[:0] = agent.turns
+            raise StepFailed(f"expected {step.expect!r}: {outcome.message}", outcome)
+        return outcome
 
     def _execute(self, step: Step) -> AgentResult | None:
         if isinstance(step, PressStep):
@@ -379,6 +493,15 @@ def _app_mismatch(active: App | None, expected: str) -> str:
     if wanted not in (active.id.casefold(), active.name.casefold()):
         return f"expected app {expected!r}, but {active.name!r} is in front"
     return ""
+
+
+def _compare(before: Image.Image | None, frame: Image.Image | None, settled: bool) -> Check:
+    if before is None or frame is None:
+        return NO_PICTURE
+    if not settled:
+        return MOVING
+    changed = difference(before, signature(frame)) >= CHANGE_THRESHOLD
+    return CHANGED if changed else UNCHANGED
 
 
 def _sends_keys(step: Step) -> bool:

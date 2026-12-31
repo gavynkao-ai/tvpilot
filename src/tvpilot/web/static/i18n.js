@@ -3,6 +3,18 @@
 // by app.js goes through t().
 
 const ZH = {
+  // the check after each step (spec/runner.py)
+  "Checked: {text}": "已驗證：{text}",
+  "Not confirmed: {text}": "未能確認：{text}",
+  "the TV reports that the app is open": "電視回報 App 已開啟",
+  "the TV reports the home screen": "電視回報已在首頁",
+  "the TV did not answer which app is open": "電視沒有回應目前開啟的 App",
+  "the screen changed": "畫面有變化",
+  "the screen did not change": "畫面沒有變化",
+  "the screen stayed the same, as expected": "畫面如預期沒有變化",
+  "the screen keeps moving, so a change cannot be told apart": "畫面一直在動，無法判斷按鍵有沒有作用",
+  "no picture to compare": "沒有畫面可以比對",
+
   // top bar and status
   Device: "裝置",
   "Connecting…": "連線中…",

@@ -670,6 +670,9 @@ def _step_event(step: StepResult) -> Event:
             "duration": round(step.duration, 2),
             "message": step.message,
             "tokens": step.usage.total,
+            "check": (
+                {"confirmed": step.check.confirmed, "text": step.check.text} if step.check else None
+            ),
         },
     }
 

@@ -7,6 +7,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Every step that acts on the TV is checked after it ran. `launch` and `press: Home` ask the TV
+  which app is open and fail on the wrong one; other keys and `type` compare the screen before
+  and after, and no change is shown as "not confirmed". `expect_change: true|false` makes that a
+  pass/fail check, and `expect: "The Settings menu is open"` has the vision model check the
+  screen after a `press`, `type`, `launch` or `wait`. Shown in the CLI, web UI, report and chat.
 - Camera settings (Linux): exposure, gain, white balance, sharpness, 50/60 Hz anti-flicker and
   more, in the web UI (Connection > Camera settings…, with the live picture) and as
   `tvpilot camera show|set|reset`. They are remembered per camera and put back whenever it is
