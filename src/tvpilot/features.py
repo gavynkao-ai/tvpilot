@@ -9,7 +9,7 @@ web server's routes, so a new route has to be added here or to ``NOT_FOR_CHAT``.
 import json
 from dataclasses import dataclass
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 Confirm = Literal["never", "once", "always"]
 """When the user has to say yes: never (it only reads), once per message, or every time."""
@@ -63,6 +63,7 @@ PARAMS: dict[str, ParamType] = {
     "dtr": "boolean",
     "rts": "boolean",
     "keys": "array",
+    "keywords": "array",
 }
 
 FEATURES: tuple[Feature, ...] = (
@@ -259,6 +260,25 @@ FEATURES: tuple[Feature, ...] = (
         confirm="always",
         note="source: sim, serial:/dev/ttyUSB0?baud=115200, telnet://host, or ssh://user@host; "
         "a password is never asked for or passed on here",
+    ),
+    Feature(
+        "watch_keywords",
+        "Look for keywords in the debug logs",
+        "PUT",
+        "/api/logs/keywords",
+        ("keywords",),
+        note="words or regular expressions. From then on you, and the agent at every turn of a "
+        "goal, are shown the new lines with them; [] ends it. It raises no issue: see trigger",
+    ),
+    Feature(
+        "search_log",
+        "Search the debug logs",
+        "GET",
+        "/api/logs/search",
+        ("text",),
+        (),
+        "never",
+        note="all lines kept; a word or a regular expression",
     ),
     Feature(
         "read_log",
@@ -472,6 +492,8 @@ def checked(name: Any, args: Any) -> dict[str, Any]:
     for key in known:
         if f"{{{key}}}" in path:
             path = path.replace(f"{{{key}}}", _path_part(key, str(body.pop(key))))
+    if feature.method == "GET" and body:
+        path += "?" + urlencode(body)
     return {
         "type": "use",
         "feature": feature.name,

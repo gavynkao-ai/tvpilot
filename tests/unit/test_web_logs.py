@@ -69,7 +69,7 @@ def wait_for_text(client: TestClient, session_id: int, text: str) -> list[str]:
 
 
 def test_simulator_console_session(client: TestClient, state: WebState, tmp_path: Path) -> None:
-    assert client.get("/api/logs").json() == {"sessions": [], "simulator": True}
+    assert client.get("/api/logs").json() == {"sessions": [], "simulator": True, "keywords": []}
     opened = client.post("/api/logs", json={"source": "sim", "name": "TV console"}).json()
     assert opened["status"] == "connected"
     assert opened["label"] == "simulator console"

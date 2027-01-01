@@ -38,6 +38,7 @@ from tvpilot.logs import (
     send_command,
 )
 from tvpilot.logs.commands import Command, checked
+from tvpilot.logs.digest import MAX_KEYWORD, MAX_KEYWORDS, search
 from tvpilot.logs.session import RAW_KEEP
 
 if TYPE_CHECKING:
@@ -131,6 +132,10 @@ class SerialRequest(BaseModel):
     flow: Literal["none", "rtscts", "xonxoff", "dsrdtr"] = "none"
 
 
+class KeywordsRequest(BaseModel):
+    keywords: list[str] = Field(max_length=MAX_KEYWORDS)
+
+
 class FileRequest(BaseModel):
     on: bool
 
@@ -154,6 +159,35 @@ class RunRequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
 
 
+def tv_logs(state: "WebState") -> list[LogSession]:
+    """The logs of the connected TV: the simulator's console says nothing about a real one."""
+    return [
+        session
+        for session in state.logs.sessions()
+        if state.simulator is not None or not isinstance(session.transport, SimulatorConsole)
+    ]
+
+
+def describe_logs(state: "WebState") -> str:
+    """The open debug logs and what is new in them, for the chat's model."""
+    shown = tv_logs(state)
+    if not shown:
+        return "No debug log is open."
+    lines = [
+        f"- id {session_id}: {session.name}, {session.status.value}"
+        + (f" ({session.error})" if session.error else "")
+        for session_id, session in state.logs.items()
+        if session in shown
+    ]
+    news = state.chat_logs.new() or "no new lines."
+    watched = ", ".join(state.log_keywords.texts) or "none"
+    return (
+        "Open debug logs:\n"
+        + "\n".join(lines)
+        + f"\nWatched keywords: {watched}.\nIn the logs since your last answer: {news}"
+    )
+
+
 def session_info(session_id: int, session: LogSession) -> dict[str, Any]:
     return {
         "id": session_id,
@@ -174,7 +208,28 @@ def add_log_routes(app: FastAPI, state: "WebState") -> None:  # noqa: PLR0915 - 
         return {
             "sessions": [session_info(i, s) for i, s in state.logs.items()],
             "simulator": state.simulator is not None,
+            "keywords": list(state.log_keywords.texts),
         }
+
+    @app.put("/api/logs/keywords")
+    def set_keywords(body: KeywordsRequest) -> dict[str, Any]:
+        """What the assistant and the agent are told about when it appears in a log."""
+        if body.keywords and not tv_logs(state):
+            raise HTTPException(409, "no debug log is open: open one first")
+        try:
+            state.log_keywords.set(body.keywords)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        return {"ok": True, "keywords": list(state.log_keywords.texts)}
+
+    @app.get("/api/logs/search")
+    def search_logs(text: str) -> dict[str, Any]:
+        if not 1 <= len(text) <= MAX_KEYWORD:
+            raise HTTPException(400, f"search for 1 to {MAX_KEYWORD} characters")
+        sessions = tv_logs(state)
+        if not sessions:
+            raise HTTPException(409, "no debug log is open: open one first")
+        return dict(search(sessions, text))
 
     @app.get("/api/logs/ports")
     def ports() -> list[dict[str, str]]:

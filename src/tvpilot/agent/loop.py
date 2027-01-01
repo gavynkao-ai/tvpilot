@@ -164,6 +164,7 @@ class VisionAgent:
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,  # stamps turns, to line them up with logs
         menus: MenuStore | None = None,  # remembered app menus, shown to the model as a map
+        new_logs: Callable[[], str] = str,  # the debug log since the last call, in short
     ) -> None:
         self.device = device
         self.screen = screen
@@ -175,6 +176,7 @@ class VisionAgent:
         self._clock = clock
         self._wall_clock = wall_clock
         self.menus = menus
+        self._new_logs = new_logs
 
     def achieve(self, goal: str, *, max_steps: int | None = None) -> AgentResult:
         """Navigate until the model reports the goal is visible, or a limit is hit."""
@@ -222,7 +224,9 @@ class VisionAgent:
         circled, avoid = _repeats(state, current, notes)
 
         image = encode_jpeg(frame, max_width=s.image_width, quality=s.jpeg_quality)
-        prompt = navigate_prompt(goal, index, limit, state.history[-s.history_turns :], notes)
+        prompt = navigate_prompt(
+            goal, index, limit, state.history[-s.history_turns :], notes, log=self._new_logs()
+        )
         try:
             action, usage = self._decide(prompt, image, state, avoid)
         except LLMError as e:

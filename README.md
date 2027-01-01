@@ -432,6 +432,9 @@ deleting, overwriting, changing the connection, and console commands: those ask 
 - **operate the TV**: open an app, press keys, or let the agent reach a goal;
 - **write or fix a spec**, and **run it, once or in a loop** ("run picture_mode.yaml 50 times,
   stop at the first failure");
+- **test and read the log along**: "test Netflix and watch the log for crash and error". Open a
+  log first (Logs tab, or ask the chat to). The assistant, and the agent at every turn, see the
+  new lines with your keywords, and the answer says which came during which step;
 - **watch the log**: "report it when the log shows a kernel panic" adds a log trigger;
 - **watch for a screen**: attach an image or a video (📎, paste, or drop it on the chat) and say
   "watch for this; when it shows, press Pause and save the log". TVPilot makes a pattern from

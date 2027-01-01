@@ -25,7 +25,9 @@ MAX_OUTPUT_TOKENS = 8192
 KEYFRAME_WIDTH = 768
 
 STEP_FORMS = """\
-Spec JSON: {"name": str, "description": str, "steps": [step, ...]}. Each step is an object with
+Spec JSON: {"name": str, "description": str, "steps": [step, ...]}, and optionally
+"fail_on_log": [regular expression, ...]: a step fails when a debug log line that came while it ran
+matches one (only when asked to check the log; it needs an open log). Each step is an object with
 exactly one action key, plus optional "name" (a short label):
   {"press": KEY}                      remote key; optional "repeat": int, "interval": seconds
   {"wait": seconds}
@@ -122,6 +124,7 @@ SPEC_SCHEMA: dict[str, Any] = {
         "name": {"type": "string"},
         "description": {"type": "string"},
         "steps": {"type": "array", "items": _STEP_SCHEMA},
+        "fail_on_log": {"type": "array", "items": {"type": "string"}},
     },
     "required": ["name", "steps"],
 }
@@ -276,7 +279,7 @@ def spec_from_model(data: Any) -> TestSpec:
     if isinstance(data, dict) and isinstance(data.get("steps"), list):
         # Schema-constrained models sometimes fill unused optional fields with null.
         data = {
-            **data,
+            **{key: value for key, value in data.items() if value is not None},
             "steps": [
                 {key: value for key, value in step.items() if value is not None}
                 if isinstance(step, dict)

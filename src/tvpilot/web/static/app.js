@@ -520,6 +520,7 @@ function actionPlan(action) {
       label: t("Add log trigger"),
       run: async () => {
         await post("/api/log-triggers", { name: action.name, pattern: action.pattern });
+        await post("/api/watch/start");
         await loadIssuesTab();
       },
     };
@@ -622,6 +623,13 @@ function actionPlan(action) {
 
 // Do one action and wait until it is over; how it went, for the model's next round.
 async function perform(action, plan) {
+  const started = Date.now() / 1000;
+  const result = await performed(action, plan);
+  if (Array.isArray(result)) return result; // steps: each has its own times
+  return { ...result, started, ended: Date.now() / 1000 };
+}
+
+async function performed(action, plan) {
   try {
     const out = await plan.run();
     if (out?.results) return out.results;

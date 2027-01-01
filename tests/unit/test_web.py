@@ -473,3 +473,30 @@ def test_chat_continue_route(web: Harness) -> None:
     web.replies = [{"reply": "None.", "actions": []}]
     answer = web.client.post("/api/chat/continue", json=results).json()
     assert (answer["reply"], answer["action"]) == ("None.", None)
+
+
+def test_the_chat_reads_the_log_along(web: Harness) -> None:
+    web.state.simulator = web.tv
+    answer = {"reply": "ok", "actions": []}
+    web.replies = [answer]
+    web.client.post("/api/chat", json={"message": "hi"})
+    assert "No debug log is open." in web.last_model.calls[0].prompt
+    keywords = {"keywords": ["simulated"]}
+    assert web.client.put("/api/logs/keywords", json=keywords).status_code == 409
+    web.client.post("/api/logs", json={"source": "sim"})
+    assert web.client.put("/api/logs/keywords", json=keywords).json()["keywords"] == ["simulated"]
+    web.tv.fail("simulated crash")
+    session = web.state.logs.sessions()[0]
+    for _ in range(100):
+        if "simulated crash" in session.text():
+            break
+        session.lines_since(session.next_id, timeout=0.05)
+    web.replies = [answer]
+    web.client.post("/api/chat", json={"message": "what happened?"})
+    prompt = web.last_model.calls[0].prompt
+    assert "- id 1: simulator console, connected" in prompt
+    assert "Lines with the watched keywords ('simulated'): 1." in prompt
+    assert web.client.get("/api/logs/search?text=crash").json()["count"] >= 1
+    web.state.simulator = None  # a real TV is connected now: this console is not its log
+    assert web.client.get("/api/logs/search?text=crash").status_code == 409
+    web.state.logs.close_all()

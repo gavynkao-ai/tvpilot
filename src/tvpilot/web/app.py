@@ -50,7 +50,7 @@ from tvpilot.llm.config import (
     fetch_models,
     resolve_settings,
 )
-from tvpilot.logs import CommandStore
+from tvpilot.logs import CommandStore, Keywords, LogDigest
 from tvpilot.menus import MenuError, MenuStore
 from tvpilot.record import Recorder
 from tvpilot.report import render_report
@@ -75,7 +75,7 @@ from tvpilot.web.connection import Connection, add_connection_routes
 from tvpilot.web.growth import Growth, add_growth_routes
 from tvpilot.web.issues import Issues, add_issue_routes
 from tvpilot.web.jobs import Event, Job, JobBody, JobBusyError, JobManager
-from tvpilot.web.logs import LogRegistry, add_log_routes
+from tvpilot.web.logs import LogRegistry, add_log_routes, describe_logs, tv_logs
 from tvpilot.web.settings import add_settings_routes
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -114,6 +114,7 @@ class WebState:
     chat: ChatSession = field(default_factory=ChatSession)
     last_run: RunContext | None = None  # what the assistant knows about the latest run
     logs: LogRegistry = field(default_factory=LogRegistry)
+    log_keywords: Keywords = field(default_factory=Keywords)  # watched by the chat and the agent
     log_dir: Path | None = None  # where log sessions opened in the browser are saved
     simulator: SimulatedTV | None = None  # with --device sim: offers its debug console
     model_settings: ModelSettings | None = None  # entered in the web UI; wins over the rest
@@ -127,6 +128,13 @@ class WebState:
     connection: Connection = field(default_factory=Connection)  # switching the TV and screen
     commands: CommandStore | None = None  # saved console commands for the Logs tab
     menus: MenuStore | None = None  # remembered app menus, for scan_menus and goto steps
+
+    def __post_init__(self) -> None:
+        self.chat_logs = self.log_digest()  # what the chat has read of the logs
+
+    def log_digest(self) -> LogDigest:
+        """Follows the TV's logs from now on."""
+        return LogDigest(lambda: tv_logs(self), self.log_keywords)
 
     def make_model(self) -> ManagedModel | None:
         """A new vision model from the web UI's settings, else from ``model_factory``."""
@@ -191,6 +199,8 @@ class ChatRequest(BaseModel):
 class ActionOutcome(BaseModel):
     status: Literal["passed", "failed", "stopped", "error"]
     detail: str = Field(default="", max_length=200_000)
+    started: float = Field(default=0.0, ge=0, le=1e11)  # seconds since the epoch, like log lines
+    ended: float = Field(default=0.0, ge=0, le=1e11)
 
 
 class ChatContinueRequest(BaseModel):
@@ -548,7 +558,7 @@ def _add_chat_routes(app: FastAPI, state: WebState) -> None:
     @app.post("/api/chat/continue")
     def chat_continue(body: ChatContinueRequest) -> dict[str, Any]:
         """Go on with the last message once the browser has run the actions it led to."""
-        results = [ActionResult(result.status, result.detail) for result in body.results]
+        results = [ActionResult(**result.model_dump()) for result in body.results]
         return answer(body.spec_text, results=results)
 
     def answer(
@@ -572,6 +582,7 @@ def _add_chat_routes(app: FastAPI, state: WebState) -> None:
                 "specs": _list_specs(state.specs_dir),
                 "menus": [found.describe() for found in state.menus.all()] if state.menus else [],
                 "active_app": _active_app_name(state),
+                "logs": describe_logs(state),
             }
             if results:
                 reply = state.chat.resume(model, results, **context)
@@ -784,6 +795,7 @@ def _run_job(
                     should_stop=job.stop_requested.is_set,
                     sleep=state.sleep,
                     menus=state.menus,
+                    new_logs=state.log_digest().new,
                 )
             # No device lock here: while a job runs, the API rejects key presses (409).
             runner = Runner(

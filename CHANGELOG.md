@@ -7,6 +7,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The AI reads the debug log along. The chat is told which logs are open and what is new in them
+  after every action, and the agent at every turn: lines with watched keywords, lines that look
+  like a problem, and the latest few. "Test Netflix and watch the log for crash" sets the
+  keywords, runs the test, and reports which ones came and when. The chat can also search the
+  logs and write specs with `fail_on_log`. CLI: `--log-keyword` on `run` and `goal`.
 - The chat knows and can use TVPilot's other features too: issues, debug logs and consoles,
   camera settings, connection, patterns, triggers, saved specs, recording and feature requests
   (`tvpilot/features.py`). It works on a request in rounds: it sees the results of its actions

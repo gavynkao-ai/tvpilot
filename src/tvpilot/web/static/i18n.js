@@ -35,6 +35,8 @@ const ZH = {
   "List the open debug logs": "列出開啟中的除錯日誌",
   "List the serial ports": "列出序列埠",
   "Open a debug log": "開啟除錯日誌",
+  "Look for keywords in the debug logs": "監控除錯日誌的關鍵字",
+  "Search the debug logs": "搜尋除錯日誌",
   "Read a debug log": "讀取除錯日誌",
   "Close a debug log": "關閉除錯日誌",
   "Clear a debug log": "清除除錯日誌",

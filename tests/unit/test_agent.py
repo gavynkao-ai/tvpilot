@@ -400,3 +400,21 @@ def test_done_on_a_goal_that_is_not_about_live_video_is_taken(
     launch = {"observation": "", "reasoning": "", "action": "launch", "app": "StreamFlix"}
     agent, _, _ = make_agent(tv, roku, [launch, finish()])
     assert agent.achieve("a video is playing in StreamFlix").success
+
+
+def test_the_agent_reads_the_log_along(tv: SimulatedTV, roku: RokuDevice) -> None:
+    news = iter(["1 new line.\n  player: DRM error", ""])
+    model = ScriptedModel([press("Down"), finish()])
+    agent = VisionAgent(
+        roku,
+        SimulatorFrameSource(tv),
+        model,
+        settings=FAST,
+        sleep=lambda _: None,
+        new_logs=lambda: next(news),
+    )
+    agent.achieve("Open Settings")
+    assert (
+        "debug log since the last turn: 1 new line.\n  player: DRM error" in model.calls[0].prompt
+    )
+    assert "debug log" not in model.calls[1].prompt

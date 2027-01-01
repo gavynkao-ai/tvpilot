@@ -50,6 +50,8 @@ from tvpilot.llm.openai_compat import OpenAICompatModel
 from tvpilot.logs import (
     CommandError,
     CommandStore,
+    Keywords,
+    LogDigest,
     LogError,
     LogSession,
     Transport,
@@ -144,6 +146,13 @@ LogOption = Annotated[
         help="Debug log to follow (repeatable): serial:/dev/ttyUSB0[?baud=N], "
         "telnet://HOST[:PORT], ssh://[USER@]HOST[:PORT][?cmd=COMMAND], "
         f"or '{SIM}' for the simulator's console. SSH passwords: TVPILOT_SSH_PASSWORD.",
+    ),
+]
+LogKeywordOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        help="Word or regular expression the agent is told about when it appears in the --log "
+        "(repeatable).",
     ),
 ]
 DataDirOption = Annotated[
@@ -348,7 +357,14 @@ def _execute(
     stop_on_failure: bool = False,
     data_dir: Path | None = None,
     scan_new_apps: bool = True,
+    keywords: Sequence[str] = (),
 ) -> None:
+    if keywords and not logs:
+        raise _fail("--log-keyword needs a log: add --log SOURCE", EXIT_USAGE)
+    try:
+        watched = Keywords(keywords)
+    except ValueError as e:
+        raise _fail(str(e), EXIT_USAGE) from e
     menus = _menu_store(data_dir)
     model = _spec_model(spec, model_name, scan_new_apps=scan_new_apps)
 
@@ -364,7 +380,12 @@ def _execute(
                         EXIT_USAGE,
                     )
                 agent = VisionAgent(
-                    session.device, session.screen, model, on_turn=_print_turn, menus=menus
+                    session.device,
+                    session.screen,
+                    model,
+                    on_turn=_print_turn,
+                    menus=menus,
+                    new_logs=LogDigest(lambda: session.logs, watched).new,
                 )
             typer.secho(spec.name, bold=True)
             runner = Runner(
@@ -421,6 +442,7 @@ def run(
     model: ModelOption = None,
     report: ReportOption = None,
     log: LogOption = None,
+    log_keyword: LogKeywordOption = None,
     repeat: Annotated[
         int, typer.Option(min=1, max=1000, help="Run it this many times in a row (a loop test).")
     ] = 1,
@@ -452,6 +474,7 @@ def run(
         rounds=repeat,
         stop_on_failure=stop_on_failure,
         scan_new_apps=scan_new_apps,
+        keywords=log_keyword or (),
     )
 
 
@@ -464,10 +487,11 @@ def goal(
     report: ReportOption = None,
     max_steps: Annotated[int, typer.Option(min=1, max=100, help="Max agent turns.")] = 15,
     log: LogOption = None,
+    log_keyword: LogKeywordOption = None,
 ) -> None:
     """Let the vision agent reach a goal on the TV."""
     spec = TestSpec(name=f"Goal: {text}", steps=[GoalStep(goal=text, max_steps=max_steps)])
-    _execute(spec, device, screen, model, report, log or ())
+    _execute(spec, device, screen, model, report, log or (), keywords=log_keyword or ())
 
 
 def _require_text_model(model_name: str | None) -> OpenAICompatModel:
