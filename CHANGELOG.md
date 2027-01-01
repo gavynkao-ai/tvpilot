@@ -7,6 +7,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The chat knows and can use TVPilot's other features too: issues, debug logs and consoles,
+  camera settings, connection, patterns, triggers, saved specs, recording and feature requests
+  (`tvpilot/features.py`). It works on a request in rounds: it sees the results of its actions
+  and the new screen, goes on by itself, and says how it ended. Reading needs no confirmation,
+  other actions one per message, and deleting, overwriting, connecting and console commands
+  one each time.
 - Every step that acts on the TV is checked after it ran. `launch` and `press: Home` ask the TV
   which app is open and fail on the wrong one; other keys and `type` compare the screen before
   and after, and no change is shown as "not confirmed". `expect_change: true|false` makes that a

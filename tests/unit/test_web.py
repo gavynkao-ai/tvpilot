@@ -1,14 +1,17 @@
 import json
+import re
 import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from tvpilot.agent import AgentSettings
 from tvpilot.devices import RokuDevice
 from tvpilot.devices.simulator import SimulatedTV, SimulatorServer
+from tvpilot.features import CHAT_ACTIONS, FEATURES, NOT_FOR_CHAT
 from tvpilot.llm import ScriptedModel
 from tvpilot.spec import load_spec
 from tvpilot.video import SimulatorFrameSource
@@ -382,6 +385,7 @@ def test_chat_round_trip(web: Harness) -> None:
     assert answer == {
         "reply": "Home screen.",
         "action": {"type": "press", "keys": ["Home"]},
+        "confirm": "once",
         "tokens": 120,
     }
     history = web.client.get("/api/chat").json()["messages"]
@@ -435,3 +439,37 @@ def test_chat_errors(web: Harness) -> None:
     web.replies = ["garbage", "garbage"]
     assert web.client.post("/api/chat", json={"message": "hi"}).status_code == 502
     assert web.client.post("/api/chat", json={"message": ""}).status_code == 422
+
+
+# --- the features the chat can use ---
+
+
+def _plain(method: str, path: str) -> tuple[str, str]:
+    path = path.replace("/log.txt", "/{name}")  # one of the files of an issue
+    return method, re.sub(r"\{[^}]*\}", "{}", path)
+
+
+def test_every_route_is_known_to_the_chat_or_left_out_on_purpose(web: Harness) -> None:
+    listed = [(f.method, f.path) for f in FEATURES] + [*CHAT_ACTIONS, *NOT_FOR_CHAT]
+    known = {_plain(*route) for route in listed}
+    routes = {
+        _plain(method, route.path)
+        for route in create_app(web.state).routes
+        if isinstance(route, APIRoute) and route.path.startswith("/api")
+        for method in route.methods or ()
+    }
+    assert routes == known
+    assert len(known) == len(listed)  # nothing twice
+
+
+def test_chat_continue_route(web: Harness) -> None:
+    results = {"results": [{"status": "passed", "detail": "[]"}]}
+    web.replies = [{"reply": "x", "actions": []}]
+    assert web.client.post("/api/chat/continue", json=results).status_code == 409
+    web.replies = [{"reply": "Looking.", "actions": [{"type": "use", "feature": "list_issues"}]}]
+    answer = web.client.post("/api/chat", json={"message": "any issues?"}).json()
+    assert answer["confirm"] == "never"
+    assert answer["action"]["path"] == "/api/issues"
+    web.replies = [{"reply": "None.", "actions": []}]
+    answer = web.client.post("/api/chat/continue", json=results).json()
+    assert (answer["reply"], answer["action"]) == ("None.", None)

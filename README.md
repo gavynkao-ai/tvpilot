@@ -424,7 +424,10 @@ tab, add the crash screen with **Use current screen**, press Home, start watchin
 ## Doing it all from the chat
 
 The chat is the simplest way to use TVPilot: say what you want, check the proposal, and
-confirm it. Nothing happens before you confirm. It can:
+confirm it. The assistant then looks at the results and the screen and goes on until your request
+is done, or says why it could not. Looking something up needs no confirmation. Anything else waits
+for your first OK, and the next steps of the same request then run by themselves, except for
+deleting, overwriting, changing the connection, and console commands: those ask every time. It can:
 
 - **operate the TV**: open an app, press keys, or let the agent reach a goal;
 - **write or fix a spec**, and **run it, once or in a loop** ("run picture_mode.yaml 50 times,
@@ -438,6 +441,8 @@ confirm it. Nothing happens before you confirm. It can:
 - **several of these at once**: "open Tubi, play a live channel, and report it if the picture
   does not change for 10 minutes" is one proposal of steps, run in order after one confirmation;
   a step that fails does not stop the rest (it still starts watching), only Stop does;
+- **use the rest of TVPilot**: "which issues were found last night?", "make the camera picture
+  sharper", "why did the TV crash? look at the log", "turn off the Crash pattern";
 - save what it cannot do yet as a **feature request** (see below).
 
 Loop runs also work from the CLI: `tvpilot run spec.yaml --repeat 50 --stop-on-failure`. The

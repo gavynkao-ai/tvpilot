@@ -12,7 +12,7 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -28,7 +28,15 @@ from pydantic import BaseModel, Field
 
 from tvpilot import __version__
 from tvpilot.agent import AgentSettings, AgentTurn, VisionAgent
-from tvpilot.chat import ChatBusyError, ChatSession, RunContext, describe_run
+from tvpilot.chat import (
+    MAX_STEPS,
+    ActionResult,
+    ChatAttachment,
+    ChatBusyError,
+    ChatSession,
+    RunContext,
+    describe_run,
+)
 from tvpilot.devices.base import DeviceError, TVDevice, resolve_app
 from tvpilot.devices.keys import literal_keys
 from tvpilot.devices.simulator import SimulatedTV
@@ -178,6 +186,18 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     spec_text: str | None = Field(default=None, max_length=100_000)  # the editor's contents
     attachments: list[str] = Field(default_factory=list, max_length=4)  # ids from the upload
+
+
+class ActionOutcome(BaseModel):
+    status: Literal["passed", "failed", "stopped", "error"]
+    detail: str = Field(default="", max_length=200_000)
+
+
+class ChatContinueRequest(BaseModel):
+    """The results of the last answer's actions, one for each."""
+
+    results: list[ActionOutcome] = Field(min_length=1, max_length=MAX_STEPS)
+    spec_text: str | None = Field(default=None, max_length=100_000)
 
 
 class RecordStopRequest(BaseModel):
@@ -523,7 +543,20 @@ def _add_chat_routes(app: FastAPI, state: WebState) -> None:
 
     @app.post("/api/chat")
     def chat(body: ChatRequest) -> dict[str, Any]:
-        attachments = resolve(state, body.attachments)
+        return answer(body.spec_text, body.message, resolve(state, body.attachments))
+
+    @app.post("/api/chat/continue")
+    def chat_continue(body: ChatContinueRequest) -> dict[str, Any]:
+        """Go on with the last message once the browser has run the actions it led to."""
+        results = [ActionResult(result.status, result.detail) for result in body.results]
+        return answer(body.spec_text, results=results)
+
+    def answer(
+        spec_text: str | None,
+        message: str = "",
+        attachments: Sequence[ChatAttachment] = (),
+        results: Sequence[ActionResult] = (),
+    ) -> dict[str, Any]:
         screenshot = _screenshot_for_model(state)
         # With nothing to look at, the question is text only: the text model answers it.
         model = state.make_model() if screenshot or attachments else state.make_text_model()
@@ -531,30 +564,36 @@ def _add_chat_routes(app: FastAPI, state: WebState) -> None:
             raise HTTPException(400, f"the assistant needs a model: {SETUP_HINT}")
         model.on_retry = _retry_logger(state.jobs.publish)
         try:
-            reply = state.chat.ask(
-                model,
-                body.message,
-                screenshot=screenshot,
-                spec_text=body.spec_text,
-                last_run=state.last_run,
-                device=state.device_label,
-                attachments=attachments,
-                specs=_list_specs(state.specs_dir),
-                menus=[found.describe() for found in state.menus.all()] if state.menus else [],
-                active_app=_active_app_name(state),
-            )
-        except ChatBusyError as e:
+            context: dict[str, Any] = {
+                "screenshot": screenshot,
+                "spec_text": spec_text,
+                "last_run": state.last_run,
+                "device": state.device_label,
+                "specs": _list_specs(state.specs_dir),
+                "menus": [found.describe() for found in state.menus.all()] if state.menus else [],
+                "active_app": _active_app_name(state),
+            }
+            if results:
+                reply = state.chat.resume(model, results, **context)
+            else:
+                reply = state.chat.ask(model, message, attachments=attachments, **context)
+        except (ChatBusyError, ValueError) as e:
             raise HTTPException(409, str(e)) from e
         except LLMError as e:
             raise HTTPException(502, str(e)) from e
         finally:
             model.close()
         action = reply.action
-        if action and action["type"] == "spec" and body.spec_text:
+        if action and action["type"] == "spec" and spec_text:
             # Diff against the editor's spec in the same layout, so only real changes show.
-            before = _normalized_spec(body.spec_text)
+            before = _normalized_spec(spec_text)
             action = {**action, "before": before} if before else action
-        return {"reply": reply.text, "action": action, "tokens": reply.usage.total}
+        return {
+            "reply": reply.text,
+            "action": action,
+            "confirm": reply.confirm,
+            "tokens": reply.usage.total,
+        }
 
 
 # --- helpers ----------------------------------------------------------------------------------

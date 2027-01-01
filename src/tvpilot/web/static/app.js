@@ -467,6 +467,24 @@ function diffBlock(before, after) {
 // label, and run(), which returns the started job when the action starts one, else nothing.
 function actionPlan(action) {
   const extras = [];
+  if (action.type === "use") {
+    const args = Object.entries(action.args).map(([key, value]) => `${key}: ${Array.isArray(value) ? value.join(", ") : value}`);
+    const long = args.some((arg) => arg.length > 120 || arg.includes("\n"));
+    if (long) extras.push(el("pre", { class: "diff", text: args.join("\n") }));
+    const title = t(action.title);
+    return {
+      what: args.length && !long ? `${title} (${args.join(", ")})` : title,
+      extras,
+      label: t("Do it"),
+      run: async () => {
+        const options = { method: action.method };
+        if (action.body) options.body = JSON.stringify(action.body);
+        const data = await api(action.path, options);
+        if (action.method !== "GET") await Promise.allSettled([loadIssuesTab(), loadLogSessions(), loadRequests(), loadSpecList()]);
+        return { data, job: data?.job };
+      },
+    };
+  }
   if (action.type === "launch") {
     return { what: t("Open the app {app}", { app: action.app }), extras, label: t("Open app"), run: async () => (await post("/api/launch", { app: action.app })).job };
   }
@@ -583,29 +601,50 @@ function actionPlan(action) {
         // frozen screen" should still watch when the agent could not find the channel. Only
         // the Stop button ends the sequence.
         const items = [...list.children];
-        const failed = [];
+        const results = [];
         for (const [index, plan] of plans.entries()) {
           items[index].className = "active";
-          let status = "passed";
-          try {
-            const job = await plan.run();
-            const started = job && typeof job.id === "number" && job.status ? job : null; // a background job, not a plain reply
-            // An app shows a splash screen first; the next step should see the app itself.
-            if (action.actions[index].type === "launch") await new Promise((resolve) => setTimeout(resolve, 4000));
-            if (started) status = await jobOutcome(started.id);
-          } catch (error) {
-            status = "error";
-            items[index].title = error.message;
+          const result = await perform(action.actions[index], plan);
+          if (result.status === "error") items[index].title = result.detail;
+          items[index].className = result.status === "passed" ? "passed" : "failed";
+          results.push(result);
+          if (result.status === "stopped") {
+            toast(t("Stopped at step {n}; the rest was not done.", { n: index + 1 }));
+            break;
           }
-          items[index].className = status === "passed" ? "passed" : "failed";
-          if (status === "stopped") throw new Error(t("Stopped at step {n}; the rest was not done.", { n: index + 1 }));
-          if (status !== "passed") failed.push(t("step {n}: {status}", { n: index + 1, status: t(status) }));
         }
-        if (failed.length) toast(t("Done, but not every step passed ({failed}).", { failed: failed.join(", ") }));
+        return { results };
       },
     };
   }
   return null;
+}
+
+// Do one action and wait until it is over; how it went, for the model's next round.
+async function perform(action, plan) {
+  try {
+    const out = await plan.run();
+    if (out?.results) return out.results;
+    // launch, goal, run, ... return the background job they started, a feature its answer.
+    const job = action.type === "use" ? out.job : out;
+    if (job && typeof job.id === "number" && job.status) return { status: await jobOutcome(job.id), detail: "" };
+    // The TV reacts a moment later, and an app shows a splash screen first: the next step, and
+    // the next screenshot, should see the result.
+    if (action.type === "launch") await pause(4000);
+    if (action.type === "press" || action.feature === "type_text") await pause(1500);
+    const data = action.type === "use" ? out.data : null;
+    return { status: "passed", detail: data == null ? "" : resultText(data) };
+  } catch (error) {
+    return { status: "error", detail: error.message };
+  }
+}
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// An answer as text for the model, without the pictures in it and not longer than it can use.
+function resultText(data) {
+  const text = typeof data === "string" ? data : JSON.stringify(data, (key, value) => (typeof value === "string" && value.startsWith("data:") ? undefined : value));
+  return text.length > 20000 ? `${text.slice(0, 10000)}\n[...]\n${text.slice(-10000)}` : text;
 }
 
 // Wait for a background job to end; its status: passed, failed, stopped, or error.
@@ -618,34 +657,46 @@ async function jobOutcome(id) {
   }
 }
 
-function actionCard(action) {
+// A proposed action. Without a click it runs at once when it only reads, or when the user already
+// confirmed this request. Afterwards the model sees the results and goes on.
+function actionCard(action, request = { allowed: false }, confirm = "always") {
   const card = el("div", { class: "action-card" });
   const plan = actionPlan(action);
   if (!plan) return card;
   const buttons = el("div", { class: "buttons" });
-  const button = el("button", { class: "btn primary small", type: "button", text: plan.label });
-  button.addEventListener("click", async () => {
-    button.disabled = true;
-    try {
-      await plan.run();
-      buttons.replaceWith(el("div", { class: "done", text: t("Done.") }));
-    } catch (error) {
-      button.disabled = false;
-      toast(error.message);
-    }
-  });
-  buttons.append(button);
+  const status = el("div", { class: "done" });
+  const go = async () => {
+    status.textContent = t("Working…");
+    buttons.replaceWith(status);
+    const outcome = await perform(action, plan);
+    const results = Array.isArray(outcome) ? outcome : [outcome];
+    const bad = results.filter((result) => result.status !== "passed");
+    status.textContent = bad.length ? bad.map((result) => result.detail || t(result.status)).join("; ") : t("Done.");
+    if (bad.length) status.classList.add("failed");
+    const stopped = results.some((result) => result.status === "stopped");
+    if (!stopped && action.type !== "request") await continueChat(results, request);
+  };
+  const run = confirm === "never" || (confirm === "once" && request.allowed);
+  if (!run) {
+    const button = el("button", { class: "btn primary small", type: "button", text: plan.label });
+    button.addEventListener("click", () => {
+      request.allowed = true;
+      go();
+    });
+    buttons.append(button);
+  }
   card.append(el("div", { class: "what", text: plan.what }), ...plan.extras, buttons);
+  if (run) setTimeout(go); // once the card is on the page
   return card;
 }
 
-function addMessage(role, text, action = null, attachments = []) {
+function addMessage(role, text, action = null, attachments = [], request = undefined, confirm = undefined) {
   chatLog().querySelector(".chat-hint")?.remove();
   const item = el("li", { class: `msg ${role}`, text });
   if (attachments.length) {
     item.append(el("div", { class: "thumbs" }, ...attachments.map((id) => el("img", { src: `/api/chat/attachments/${id}/preview.jpg`, alt: t("Attachment") }))));
   }
-  if (action) item.append(actionCard(action));
+  if (action) item.append(actionCard(action, request, confirm));
   chatLog().append(item);
   chatLog().scrollTop = chatLog().scrollHeight;
   return item;
@@ -717,11 +768,33 @@ async function sendChat(message) {
   chatFiles.length = 0;
   renderChatFiles();
   addMessage("user", text, null, attachments);
+  await askChat("/api/chat", { message: text, attachments }, { allowed: false });
+}
+
+// Show the model what its actions did; it goes on, or says how the request ended.
+async function continueChat(results, request) {
+  if (request !== chatRequest) return; // the user has asked for something else, or stopped it
+  selectTab($("#tab-chat"));
+  await askChat("/api/chat/continue", { results }, request);
+}
+
+let chatRequest = null; // the message being worked on; .allowed once the user confirmed an action
+
+async function askChat(path, body, request) {
+  chatRequest = request;
+  $("#chat-send").disabled = true;
   const typing = addMessage("assistant typing", "");
-  try {
-    const reply = await post("/api/chat", { message: text, spec_text: $("#spec-text").value || null, attachments });
+  const stop = el("button", { class: "btn small", type: "button", text: t("Stop") });
+  stop.addEventListener("click", () => {
+    chatRequest = null;
     typing.remove();
-    addMessage("assistant", reply.reply, reply.action);
+  });
+  typing.append(stop);
+  try {
+    const reply = await post(path, { ...body, spec_text: $("#spec-text").value || null });
+    typing.remove();
+    if (request !== chatRequest) return;
+    addMessage("assistant", reply.reply, reply.action, [], request, reply.confirm);
   } catch (error) {
     typing.remove();
     addMessage("error", error.message);
@@ -774,6 +847,7 @@ function setUpChat() {
   }
   $("#chat-clear").addEventListener("click", async () => {
     await api("/api/chat", { method: "DELETE" }).catch((e) => toast(e.message));
+    chatRequest = null;
     chatLog().replaceChildren();
   });
 }
